@@ -1,12 +1,17 @@
 //! Orders owner reservations and publishes one set of effects per request.
 mod acl;
 mod clock;
+mod fast;
 mod locks;
+mod memory;
 mod overlay;
 mod pubsub;
 mod recovery;
 mod script;
+mod wait;
 pub use acl::Acl;
+pub use fast::{FastRead, SharedBulk};
+pub use memory::{MemoryPolicy, human_bytes, parse_memory_bytes};
 use overlay::{Base, Changes, Overlay};
 pub use pubsub::{PubSub, PushSink};
 use rr_commands::{Op, WRONGTYPE};
@@ -21,8 +26,17 @@ use std::{
     path::Path,
     sync::{Arc, RwLock, RwLockWriteGuard},
 };
+#[inline]
+fn owner_hash(hash: u64, n: usize) -> usize {
+    let index = hash as usize;
+    if n.is_power_of_two() {
+        index & (n - 1)
+    } else {
+        index % n
+    }
+}
 fn owner_parts(db: u8, key: &[u8], n: usize) -> usize {
-    rr_kernel::key_hash(db, key) as usize % n
+    owner_hash(rr_kernel::key_hash(db, key), n)
 }
 fn owner(id: &Id, n: usize) -> usize {
     owner_parts(id.0, &id.1, n)
@@ -32,6 +46,7 @@ pub struct Engine {
     journal: Option<FileJournal>,
     aof: bool,
     feed: rr_replication::Feed,
+    replica: Arc<std::sync::atomic::AtomicBool>,
     pubsub: Arc<PubSub>,
     acl: Arc<Acl>,
     scripts: Arc<ScriptHub>,
@@ -42,12 +57,21 @@ pub struct Engine {
     pub(crate) clock: Arc<TrueTime>,
     pub(crate) locks: std::sync::Mutex<locks::LockTable>,
     pub(crate) loading: std::sync::atomic::AtomicBool,
+    compat: std::sync::atomic::AtomicU8,
+    maxmemory: std::sync::atomic::AtomicU64,
+    maxmemory_policy: std::sync::atomic::AtomicU8,
+    used: std::sync::atomic::AtomicU64,
+    fast_blocked: std::sync::atomic::AtomicU8,
+    fast_modules: std::sync::atomic::AtomicBool,
+    access: std::sync::Mutex<memory::AccessState>,
 }
 pub struct Connection {
     engine: Arc<Engine>,
     watched: BTreeMap<Id, Watch>,
     client: u64,
     serial: u64,
+    repl_woff: u64,
+    aof_woff: u64,
 }
 impl Engine {
     pub fn open(n: usize, path: Option<&Path>) -> io::Result<Arc<Self>> {
@@ -71,11 +95,20 @@ impl Engine {
                 })
             })
             .transpose()?;
+        let feed = recovery::feed()?;
+        let mut fast_bits = 0u8;
+        if clock.enabled() {
+            fast_bits |= fast::READ_BLOCK;
+        }
+        if journal.is_some() || feed.active() {
+            fast_bits |= fast::WRITE_BLOCK;
+        }
         Ok(Arc::new(Self {
             shards,
             journal,
             aof: false,
-            feed: recovery::feed()?,
+            feed,
+            replica: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pubsub: Arc::new(PubSub::default()),
             acl: Arc::new(Acl::default()),
             scripts: Arc::new(ScriptHub::default()),
@@ -86,6 +119,15 @@ impl Engine {
             clock,
             locks: std::sync::Mutex::new(locks::LockTable::default()),
             loading: std::sync::atomic::AtomicBool::new(false),
+            compat: std::sync::atomic::AtomicU8::new(rr_kernel::RedisCompat::V7_4_7 as u8),
+            maxmemory: std::sync::atomic::AtomicU64::new(0),
+            maxmemory_policy: std::sync::atomic::AtomicU8::new(
+                memory::MemoryPolicy::NoEviction as u8,
+            ),
+            used: std::sync::atomic::AtomicU64::new(0),
+            fast_blocked: std::sync::atomic::AtomicU8::new(fast_bits),
+            fast_modules: std::sync::atomic::AtomicBool::new(false),
+            access: std::sync::Mutex::new(memory::AccessState::default()),
         }))
     }
     pub fn connect(self: &Arc<Self>, client: u64) -> Connection {
@@ -94,6 +136,8 @@ impl Engine {
             watched: BTreeMap::new(),
             client,
             serial: 0,
+            repl_woff: 0,
+            aof_woff: 0,
         }
     }
     pub fn pubsub(&self) -> &Arc<PubSub> {
@@ -104,6 +148,58 @@ impl Engine {
     }
     pub fn scripts(&self) -> &Arc<ScriptHub> {
         &self.scripts
+    }
+    pub fn aof_enabled(&self) -> bool {
+        self.aof
+    }
+    pub fn set_compat(&self, compat: rr_kernel::RedisCompat) {
+        self.compat
+            .store(compat as u8, std::sync::atomic::Ordering::Release);
+    }
+    pub fn compat(&self) -> rr_kernel::RedisCompat {
+        rr_kernel::RedisCompat::from_u8(self.compat.load(std::sync::atomic::Ordering::Acquire))
+            .unwrap_or_default()
+    }
+    pub fn replica_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.replica.clone()
+    }
+    pub fn is_replica(&self) -> bool {
+        self.replica.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub fn replica_acks(&self, target: u64) -> usize {
+        self.feed.count_acks_at(target, false)
+    }
+    pub fn aof_replica_acks(&self, target: u64) -> usize {
+        self.feed.count_acks_at(target, true)
+    }
+    pub fn local_aof_synced(&self, target: u64) -> bool {
+        self.aof && self.journal.as_ref().is_some_and(|j| j.durable(target))
+    }
+    pub fn request_replica_ack(&self) -> bool {
+        self.feed.request_ack()
+    }
+    pub fn wait_replica_acks(
+        &self,
+        target: u64,
+        required: usize,
+        timeout: Option<std::time::Duration>,
+    ) -> usize {
+        self.feed.wait_acks(target, required, timeout, false)
+    }
+    pub fn wait_aof_replica_acks(
+        &self,
+        target: u64,
+        required: usize,
+        timeout: Option<std::time::Duration>,
+    ) -> usize {
+        self.feed.wait_acks(target, required, timeout, true)
+    }
+    pub fn wait_local_aof(&self, target: u64, timeout: Option<std::time::Duration>) -> bool {
+        self.aof
+            && self
+                .journal
+                .as_ref()
+                .is_some_and(|j| j.wait_durable(target, timeout))
     }
     pub fn all_keys(&self) -> Vec<(u8, Vec<u8>)> {
         let view = self.clock_view();
@@ -167,7 +263,8 @@ impl Engine {
         let t = clock_view.now();
         if clock_view.trusted {
             for guard in guards.values_mut() {
-                guard.sweep(t);
+                let removed = guard.sweep(t);
+                self.account_swept(removed);
             }
         }
         let (reply, changes) = {
@@ -182,9 +279,9 @@ impl Engine {
                 base: Base::Reserved(&guards, n),
                 changes: Changes::new(),
                 writes: 0,
-                pubsub: &self.pubsub,
-                acl: &self.acl,
-                scripts: &self.scripts,
+                engine: self,
+                repl_woff: self.feed.offset(),
+                aof_woff: self.journal.as_ref().map_or(0, |j| j.written()),
                 user: user.to_string(),
                 acl_prechecked: false,
             };
@@ -197,21 +294,27 @@ impl Engine {
         if let Err(e) = self.commit_gate() {
             return e;
         }
-        let ack = if let Some(j) = &self.journal {
-            let submission = if self.aof {
-                j.submit_raw(rr_persistence::aof::encode(&changes))
+        let frame: Option<Arc<[u8]>> = if self.feed.active() || (self.aof && self.journal.is_some())
+        {
+            Some(Arc::from(rr_persistence::aof::encode(&changes)))
+        } else {
+            None
+        };
+        let submission = if let Some(j) = &self.journal {
+            let submitted = if self.aof {
+                j.submit_raw(frame.clone().expect("AOF frame"))
             } else {
                 j.submit(&changes)
             };
-            match submission {
-                Ok(a) => Some(a),
+            match submitted {
+                Ok(s) => Some(s),
                 Err(_) => return Reply::err("MISCONF journal admission failed"),
             }
         } else {
             None
         };
         if self.feed.active() {
-            self.feed.publish(rr_persistence::aof::encode(&changes));
+            self.feed.publish(frame.expect("replication frame"));
         }
         let mut groups = BTreeMap::<usize, Changes>::new();
         for (k, v) in changes {
@@ -227,9 +330,13 @@ impl Engine {
         for (&i, batch) in &mut groups {
             if let Some(guard) = guards.get_mut(&i) {
                 if clock_view.trusted {
-                    guard.sweep(t);
+                    let removed = guard.sweep(t);
+                    self.account_swept(removed);
                 }
                 for (k, v) in batch.drain() {
+                    if self.memory_enabled() {
+                        self.account_replace(&k, guard.raw_get(&k), v.as_ref());
+                    }
                     guard.replace(k, v);
                 }
             }
@@ -243,8 +350,8 @@ impl Engine {
         let permit = install.finish().unwrap();
         assert_eq!(permit.transaction(), id);
         drop(guards);
-        if let Some(a) = ack
-            && a.recv().is_err()
+        if let Some(submission) = submission
+            && submission.ack.recv().is_err()
         {
             std::process::abort()
         }
@@ -270,18 +377,9 @@ impl Engine {
     }
     fn wait_change(&self, generation: u64, timeout: Option<std::time::Duration>) {
         let (lock, cv) = &*self.notify;
-        let g = lock.lock().unwrap();
-        if *g != generation {
-            return;
-        }
-        match timeout {
-            Some(d) => {
-                drop(cv.wait_timeout_while(g, d, |x| *x == generation));
-            }
-            None => {
-                drop(cv.wait_while(g, |x| *x == generation));
-            }
-        }
+        drop(rr_kernel::wait_until(lock, cv, timeout, |g| {
+            *g != generation
+        }));
     }
 }
 impl Drop for Connection {
@@ -320,6 +418,11 @@ impl Connection {
         }
     }
     pub fn blocking_as(&mut self, user: &str, db: u8, op: &Op) -> Reply {
+        match op.name.as_str() {
+            "WAIT" => return self.wait_reply(&op.args),
+            "WAITAOF" => return self.waitaof_reply(&op.args),
+            _ => {}
+        }
         let timeout_arg: &[u8] = match op.name.as_str() {
             "BLPOP" | "BRPOP" | "BZPOPMIN" | "BZPOPMAX" => {
                 op.args.last().map(Vec::as_slice).unwrap_or(b"")
@@ -411,9 +514,9 @@ impl Connection {
             base: Base::Local(store),
             changes: Changes::new(),
             writes: 0,
-            pubsub: &self.engine.pubsub,
-            acl: &self.engine.acl,
-            scripts: &self.engine.scripts,
+            engine: &self.engine,
+            repl_woff: self.repl_woff,
+            aof_woff: self.aof_woff,
             user: if acl_prechecked {
                 String::new()
             } else {
@@ -425,7 +528,7 @@ impl Connection {
         (reply, view.changes)
     }
     fn execute_single(
-        &self,
+        &mut self,
         db: u8,
         user: &str,
         mut op: Op,
@@ -474,14 +577,19 @@ impl Connection {
             return rr_kernel::OK;
         }
         let (reply, changes) = self.single_view(&*s, db, user, &op, acl_prechecked, clock_view);
+        let mut published = None;
         if !changes.is_empty() && self.engine.feed.active() {
-            self.engine
-                .feed
-                .publish(rr_persistence::aof::encode(&changes));
+            let frame = rr_persistence::aof::encode(&changes);
+            self.engine.feed.publish(frame);
+            published = Some(self.engine.feed.offset());
         }
         let changed = !changes.is_empty();
         for (k, v) in changes {
             s.replace(k, v);
+        }
+        drop(guard);
+        if let Some(offset) = published {
+            self.repl_woff = offset;
         }
         if changed {
             self.engine.notify_change();
@@ -500,6 +608,7 @@ impl Connection {
             && ops.len() == 1
             && let Some(key) = ops[0].single_key()
             && self.engine.journal.is_none()
+            && !self.engine.memory_enabled()
         {
             let clock_view = self.engine.clock_view();
             if !(self.engine.clock.commit_wait_enabled() && !clock_view.loading) {
@@ -528,6 +637,9 @@ impl Connection {
                 break;
             }
         }
+        if engine.memory_enabled() {
+            owners.extend(0..n);
+        }
         let clock_view = engine.clock_view();
         let t = clock_view.now();
         let later = clock_view.latest();
@@ -551,7 +663,8 @@ impl Connection {
         }
         if trusted {
             for guard in guards.values_mut() {
-                guard.sweep(t);
+                let removed = guard.sweep(t);
+                engine.account_swept(removed);
             }
         }
         if exec && trusted && self.watched.values().any(|w| w.dirty(t)) {
@@ -573,9 +686,9 @@ impl Connection {
                 base: Base::Reserved(&guards, n),
                 changes: Changes::new(),
                 writes: 0,
-                pubsub: &engine.pubsub,
-                acl: &engine.acl,
-                scripts: &engine.scripts,
+                engine: &engine,
+                repl_woff: self.repl_woff,
+                aof_woff: self.aof_woff,
                 user: if needs_user {
                     user.to_string()
                 } else {
@@ -599,21 +712,34 @@ impl Connection {
         if let Err(e) = engine.commit_gate() {
             return e;
         }
-        let ack = if let Some(j) = &engine.journal {
-            let submission = if engine.aof {
-                j.submit_raw(rr_persistence::aof::encode(&changes))
+        let frame: Option<Arc<[u8]>> =
+            if engine.feed.active() || (engine.aof && engine.journal.is_some()) {
+                Some(Arc::from(rr_persistence::aof::encode(&changes)))
+            } else {
+                None
+            };
+        let submission = if let Some(j) = &engine.journal {
+            let submitted = if engine.aof {
+                j.submit_raw(frame.clone().expect("AOF frame"))
             } else {
                 j.submit(&changes)
             };
-            match submission {
-                Ok(a) => Some(a),
+            match submitted {
+                Ok(s) => Some(s),
                 Err(_) => return Reply::err("MISCONF journal admission failed"),
             }
         } else {
             None
         };
+        let aof_sequence = if engine.aof {
+            submission.as_ref().map(|submission| submission.sequence)
+        } else {
+            None
+        };
+        let mut published = None;
         if engine.feed.active() {
-            engine.feed.publish(rr_persistence::aof::encode(&changes));
+            engine.feed.publish(frame.expect("replication frame"));
+            published = Some(engine.feed.offset());
         }
         let mut groups = BTreeMap::<usize, Changes>::new();
         for (k, v) in changes {
@@ -633,9 +759,13 @@ impl Connection {
             if let Some(batch) = groups.remove(&i) {
                 let guard = guards.get_mut(&i).unwrap();
                 if trusted {
-                    guard.sweep(t);
+                    let removed = guard.sweep(t);
+                    engine.account_swept(removed);
                 }
                 for (k, v) in batch {
+                    if engine.memory_enabled() {
+                        engine.account_replace(&k, guard.raw_get(&k), v.as_ref());
+                    }
                     guard.replace(k, v);
                 }
             }
@@ -644,10 +774,16 @@ impl Connection {
         let permit = install.finish().unwrap();
         assert_eq!(permit.transaction(), id);
         drop(guards);
-        if let Some(a) = ack
-            && a.recv().is_err()
+        if let Some(submission) = submission
+            && submission.ack.recv().is_err()
         {
             std::process::abort()
+        }
+        if let Some(offset) = published {
+            self.repl_woff = offset;
+        }
+        if let Some(sequence) = aof_sequence {
+            self.aof_woff = sequence;
         }
         if had_changes {
             engine.notify_change();

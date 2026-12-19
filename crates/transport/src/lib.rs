@@ -1,8 +1,8 @@
 use rr_kernel::{Args, Reply};
-use rr_resp::{Protocol, read, write};
+use rr_resp::{Protocol, SmallFrame, read, write};
 mod tls;
 use std::{
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufReader, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
@@ -14,7 +14,7 @@ use std::{
 pub use tls::{listen_tls, server_config};
 #[derive(Clone)]
 pub struct Outbound {
-    writer: Arc<Mutex<BufWriter<TcpStream>>>,
+    writer: Arc<Mutex<TcpStream>>,
     proto: Arc<AtomicU8>,
 }
 impl Outbound {
@@ -27,20 +27,124 @@ impl Outbound {
     }
     pub fn send(&self, reply: Reply) {
         let p = self.proto();
-        if let Ok(mut out) = self.writer.lock() {
-            if write(&mut *out, p, &reply).is_ok() && out.flush().is_ok() {
+        let mut buf = Vec::with_capacity(64);
+        let encoded = write(&mut buf, p, &reply).is_ok();
+        if encoded && let Ok(mut out) = self.writer.lock() {
+            if out.write_all(&buf).is_ok() {
                 return;
             }
-            let _ = out.get_ref().shutdown(Shutdown::Both);
+            let _ = out.shutdown(Shutdown::Both);
         }
     }
 }
 pub trait Client {
-    fn takeover(&mut self, _args: &Args, _socket: &TcpStream) -> io::Result<bool> {
+    fn takeover(&mut self, _args: &[&[u8]], _socket: &TcpStream) -> io::Result<bool> {
         Ok(false)
     }
     fn attach(&mut self, _outbound: Outbound) {}
     fn request(&mut self, args: Args, protocol: &mut Protocol) -> (Reply, bool);
+    /// Handle a small parsed frame, appending its wire reply to `out`.
+    /// The default materializes owned arguments and delegates to `request`;
+    /// hot clients override this for common commands without allocating.
+    fn request_frame(
+        &mut self,
+        frame: &SmallFrame<'_>,
+        protocol: &mut Protocol,
+        out: &mut Output,
+    ) -> io::Result<bool> {
+        let (reply, end) = self.request(frame.to_owned(), protocol);
+        write(out, *protocol, &reply)?;
+        Ok(end)
+    }
+}
+type SharedBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+/// Per-connection reply buffer. Small replies accumulate contiguously in
+/// `bytes`; large values are recorded as shared slices and drained with
+/// vectored socket writes without copying them into `bytes`.
+pub struct Output {
+    bytes: Vec<u8>,
+    shared: Vec<(usize, SharedBytes)>,
+}
+impl Output {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(capacity),
+            shared: Vec::new(),
+        }
+    }
+    pub fn bytes_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.bytes
+    }
+    pub fn push_shared(&mut self, bytes: SharedBytes) {
+        let pos = self.bytes.len();
+        self.shared.push((pos, bytes));
+    }
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty() && self.shared.is_empty()
+    }
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.shared.clear();
+    }
+}
+impl Write for Output {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+fn write_vectored_all(out: &mut TcpStream, data: &Output) -> io::Result<()> {
+    let mut pieces: Vec<&[u8]> = Vec::with_capacity(data.shared.len() * 2 + 1);
+    let mut cursor = 0usize;
+    for (pos, shared) in &data.shared {
+        if *pos > cursor {
+            pieces.push(&data.bytes[cursor..*pos]);
+        }
+        pieces.push(shared.as_ref().as_ref());
+        cursor = *pos;
+    }
+    if cursor < data.bytes.len() {
+        pieces.push(&data.bytes[cursor..]);
+    }
+    let mut idx = 0usize;
+    let mut offset = 0usize;
+    while idx < pieces.len() {
+        let remaining = pieces[idx].len() - offset;
+        if remaining == 0 {
+            idx += 1;
+            offset = 0;
+            continue;
+        }
+        let end = (idx + 32).min(pieces.len());
+        let mut slices: Vec<io::IoSlice<'_>> = Vec::with_capacity(end - idx);
+        slices.push(io::IoSlice::new(&pieces[idx][offset..]));
+        for piece in &pieces[idx + 1..end] {
+            slices.push(io::IoSlice::new(piece));
+        }
+        let n = out.write_vectored(&slices)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write vectored reply",
+            ));
+        }
+        let mut left = n;
+        while left > 0 {
+            let available = pieces[idx].len() - offset;
+            if left < available {
+                offset += left;
+                left = 0;
+            } else {
+                left -= available;
+                idx += 1;
+                offset = 0;
+            }
+        }
+    }
+    Ok(())
 }
 pub(crate) struct TlsPrefixed<'a> {
     pending: Vec<u8>,
@@ -79,17 +183,89 @@ pub(crate) fn read_command_tls(
     *pending = rest;
     res
 }
-fn flushes(writer: &Arc<Mutex<BufWriter<TcpStream>>>, data: &mut Vec<u8>) -> io::Result<()> {
+fn flushes(writer: &Arc<Mutex<TcpStream>>, data: &mut Output) -> io::Result<()> {
     if data.is_empty() {
         return Ok(());
     }
     let mut out = writer.lock().unwrap();
-    let result = out.write_all(data).and_then(|_| out.flush());
+    let result = if data.shared.is_empty() {
+        out.write_all(&data.bytes)
+    } else {
+        write_vectored_all(&mut out, data)
+    };
     data.clear();
     if result.is_err() {
-        let _ = out.get_ref().shutdown(Shutdown::Both);
+        let _ = out.shutdown(Shutdown::Both);
     }
     result
+}
+enum Step {
+    Continue,
+    End,
+    ProtocolError,
+}
+#[inline]
+fn record_proto(proto: &AtomicU8, p: Protocol) {
+    proto.store(
+        match p {
+            Protocol::Resp3 => 3,
+            Protocol::Resp2 => 2,
+        },
+        Ordering::Release,
+    );
+}
+fn process_chunk<C: Client>(
+    chunk: &[u8],
+    client: &mut C,
+    p: &mut Protocol,
+    output: &mut Output,
+    proto: &AtomicU8,
+    socket: &TcpStream,
+) -> io::Result<(Step, usize)> {
+    let mut cursor = 0usize;
+    let mut small = SmallFrame::empty();
+    loop {
+        if rr_resp::parse_small_frame_into(&mut small, chunk, cursor).is_some() {
+            cursor = small.next();
+            if small.is_empty() {
+                continue;
+            }
+            if small.len() == 3 && client.takeover(small.args(), socket)? {
+                return Ok((Step::End, cursor));
+            }
+            let end = client.request_frame(&small, p, output)?;
+            record_proto(proto, *p);
+            if end {
+                return Ok((Step::End, cursor));
+            }
+            continue;
+        }
+        let (args, next) = match rr_resp::parse_buffer(chunk, cursor) {
+            Ok(Some(parsed)) => parsed,
+            Ok(None) => break,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                return Ok((Step::ProtocolError, cursor));
+            }
+            Err(e) => return Err(e),
+        };
+        cursor = next;
+        if args.is_empty() {
+            continue;
+        }
+        if args.len() == 3 {
+            let refs = [args[0].as_slice(), args[1].as_slice(), args[2].as_slice()];
+            if client.takeover(&refs, socket)? {
+                return Ok((Step::End, cursor));
+            }
+        }
+        let (reply, end) = client.request(args, p);
+        write(output, *p, &reply)?;
+        record_proto(proto, *p);
+        if end {
+            return Ok((Step::End, cursor));
+        }
+    }
+    Ok((Step::Continue, cursor))
 }
 fn serve(mut socket: TcpStream, mut client: impl Client) -> io::Result<()> {
     socket.set_nodelay(true)?;
@@ -97,80 +273,74 @@ fn serve(mut socket: TcpStream, mut client: impl Client) -> io::Result<()> {
     socket.set_write_timeout(Some(Duration::from_secs(30)))?;
     let writer_socket = socket.try_clone()?;
     let proto = Arc::new(AtomicU8::new(2));
-    let writer = Arc::new(Mutex::new(BufWriter::with_capacity(
-        64 * 1024,
-        writer_socket,
-    )));
+    let writer = Arc::new(Mutex::new(writer_socket));
     let outbound = Outbound {
         writer: writer.clone(),
         proto: proto.clone(),
     };
     client.attach(outbound.clone());
     let mut input = Vec::with_capacity(64 * 1024);
-    let mut output = Vec::with_capacity(64 * 1024);
+    let mut output = Output::new(64 * 1024);
     let mut scratch = [0u8; 64 * 1024];
     let mut p = Protocol::Resp2;
     let result = (|| -> io::Result<()> {
         loop {
-            let mut ended = false;
-            let mut cursor = 0usize;
-            loop {
-                let (args, next) = match rr_resp::parse_buffer(&input, cursor) {
-                    Ok(Some(parsed)) => parsed,
-                    Ok(None) => break,
-                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                        let _ = write(&mut output, p, &Reply::err("ERR Protocol error"));
-                        let _ = flushes(&writer, &mut output);
-                        input.clear();
-                        let _ = socket.shutdown(Shutdown::Both);
-                        return Ok(());
-                    }
-                    Err(e) => return Err(e),
-                };
-                cursor = next;
-                if args.is_empty() {
-                    continue;
-                }
-                if client.takeover(&args, &socket)? {
-                    ended = true;
-                    break;
-                }
-                let (reply, end) = client.request(args, &mut p);
-                proto.store(
-                    match p {
-                        Protocol::Resp3 => 3,
-                        Protocol::Resp2 => 2,
-                    },
-                    Ordering::Release,
-                );
-                write(&mut output, p, &reply)?;
-                if end {
-                    ended = true;
-                    break;
-                }
-            }
-            flushes(&writer, &mut output)?;
-            if ended {
-                break;
-            }
-            if cursor > 0 {
-                if cursor == input.len() {
-                    input.clear();
-                } else {
-                    input.drain(..cursor);
-                }
-            }
             let n = socket.read(&mut scratch)?;
             if n == 0 {
                 break;
             }
-            if input.len().saturating_add(n) > 64 * 1024 * 1024 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "pipeline buffer limit",
-                ));
+            let step = if input.is_empty() {
+                let (step, cursor) = process_chunk(
+                    &scratch[..n],
+                    &mut client,
+                    &mut p,
+                    &mut output,
+                    &proto,
+                    &socket,
+                )?;
+                if matches!(step, Step::Continue) && cursor < n {
+                    input.extend_from_slice(&scratch[cursor..n]);
+                }
+                step
+            } else {
+                if input.len().saturating_add(n) > 64 * 1024 * 1024 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "pipeline buffer limit",
+                    ));
+                }
+                input.extend_from_slice(&scratch[..n]);
+                let (step, cursor) = process_chunk(
+                    &input[..],
+                    &mut client,
+                    &mut p,
+                    &mut output,
+                    &proto,
+                    &socket,
+                )?;
+                if matches!(step, Step::Continue) {
+                    if cursor == input.len() {
+                        input.clear();
+                    } else {
+                        input.drain(..cursor);
+                    }
+                }
+                step
+            };
+            match step {
+                Step::ProtocolError => {
+                    let _ = write(&mut output, p, &Reply::err("ERR Protocol error"));
+                    let _ = flushes(&writer, &mut output);
+                    input.clear();
+                    let _ = socket.shutdown(Shutdown::Both);
+                    return Ok(());
+                }
+                Step::End => {
+                    flushes(&writer, &mut output)?;
+                    break;
+                }
+                Step::Continue => flushes(&writer, &mut output)?,
             }
-            input.extend_from_slice(&scratch[..n]);
         }
         Ok(())
     })();
@@ -200,4 +370,36 @@ pub fn listen<C: Client + Send + 'static>(
             })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Read, net::TcpListener};
+
+    #[test]
+    fn output_vectored_flush_preserves_owned_and_shared_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let mut out = Output::new(64);
+        out.write_all(b"one:").unwrap();
+        out.push_shared(Arc::new(b"middle".to_vec()));
+        out.bytes_mut().extend_from_slice(b":");
+        out.push_shared(Arc::new(b"tail".to_vec()));
+        out.bytes_mut().extend_from_slice(b":end");
+        assert!(!out.is_empty());
+        write_vectored_all(&mut client, &out).unwrap();
+        client.shutdown(Shutdown::Both).unwrap();
+        drop(client);
+        out.clear();
+        assert!(out.is_empty());
+        let mut got = Vec::new();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        server.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"one:middle:tail:end");
+    }
 }

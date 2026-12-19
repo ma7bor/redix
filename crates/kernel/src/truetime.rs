@@ -3,8 +3,7 @@ use std::{
     fs::{File, OpenOptions},
     io::Write,
     path::PathBuf,
-    sync::{Arc, Mutex},
-    thread,
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -92,6 +91,7 @@ pub struct ClockInterval {
     pub state: ClockState,
     pub sync_age_ms: u64,
     pub epoch: u64,
+    trusted: bool,
 }
 impl ClockInterval {
     pub fn earliest_ms(&self) -> i64 {
@@ -113,7 +113,7 @@ impl ClockInterval {
         self.latest_ns - self.earliest_ns
     }
     pub fn trusted(&self) -> bool {
-        self.state.trusted()
+        self.trusted
     }
 }
 
@@ -262,7 +262,22 @@ struct TraceSink {
 pub struct TrueTime {
     config: TrueTimeConfig,
     inner: Mutex<Inner>,
+    cv: Condvar,
     trace: Mutex<TraceSink>,
+    trusted_sync: bool,
+    trusted_free: bool,
+}
+fn configured_trust(trusted_states: &str) -> (bool, bool) {
+    let mut sync = false;
+    let mut free = false;
+    for token in trusted_states.split(',').map(str::trim) {
+        match token {
+            "synchronized" => sync = true,
+            "free_running" => free = true,
+            _ => {}
+        }
+    }
+    (sync, free)
 }
 
 fn wall_ns() -> i64 {
@@ -320,10 +335,14 @@ impl TrueTime {
         } else {
             None
         };
+        let (trusted_sync, trusted_free) = configured_trust(&config.trusted_states);
         Ok(Arc::new(Self {
             config,
             inner: Mutex::new(inner),
+            cv: Condvar::new(),
             trace: Mutex::new(TraceSink { file, seq: 0 }),
+            trusted_sync,
+            trusted_free,
         }))
     }
     pub fn disabled() -> Arc<Self> {
@@ -331,7 +350,10 @@ impl TrueTime {
         Arc::new(Self {
             config,
             inner: Mutex::new(make_inner(true, wall_ns(), 0)),
+            cv: Condvar::new(),
             trace: Mutex::new(TraceSink { file: None, seq: 0 }),
+            trusted_sync: true,
+            trusted_free: true,
         })
     }
     pub fn config(&self) -> &TrueTimeConfig {
@@ -377,7 +399,14 @@ impl TrueTime {
     pub fn commit_wait_enabled(&self) -> bool {
         self.config.enabled && self.config.commit_wait
     }
-    fn evolve(&self, inner: &Inner) -> ClockInterval {
+    fn state_trusted(&self, state: ClockState) -> bool {
+        match state {
+            ClockState::Synchronized => self.trusted_sync,
+            ClockState::FreeRunning => self.trusted_free,
+            _ => false,
+        }
+    }
+    fn evolve_at(&self, inner: &Inner, now: Instant) -> ClockInterval {
         if !self.config.enabled {
             let now = wall_ns();
             return ClockInterval {
@@ -386,6 +415,7 @@ impl TrueTime {
                 state: ClockState::Synchronized,
                 sync_age_ms: 0,
                 epoch: inner.epoch,
+                trusted: true,
             };
         }
         if !inner.valid_anchor {
@@ -395,11 +425,16 @@ impl TrueTime {
                 state: inner.forced_state.unwrap_or(ClockState::Unknown),
                 sync_age_ms: 0,
                 epoch: inner.epoch,
+                trusted: false,
             };
         }
-        let elapsed = inner.anchor.elapsed();
+        let elapsed = now.saturating_duration_since(inner.anchor);
         let elapsed_ns = (elapsed.as_nanos().min(i64::MAX as u128)) as i128;
-        let drift = elapsed_ns * self.config.drift_ppm as i128 / 1_000_000;
+        let drift = if self.config.drift_ppm == 0 {
+            0
+        } else {
+            (elapsed_ns * self.config.drift_ppm as i128 + 999_999) / 1_000_000
+        };
         let earliest = (inner.anchor_earliest_ns as i128 + elapsed_ns - drift)
             .max(inner.safe_earliest_ns as i128)
             .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
@@ -423,7 +458,11 @@ impl TrueTime {
             state,
             sync_age_ms,
             epoch: inner.epoch,
+            trusted: self.state_trusted(state),
         }
+    }
+    fn evolve(&self, inner: &Inner) -> ClockInterval {
+        self.evolve_at(inner, Instant::now())
     }
     pub fn sample(&self) -> ClockInterval {
         if !self.config.enabled {
@@ -434,6 +473,7 @@ impl TrueTime {
                 state: ClockState::Synchronized,
                 sync_age_ms: 0,
                 epoch: 1,
+                trusted: true,
             };
         }
         let inner = self.inner.lock().unwrap();
@@ -449,7 +489,8 @@ impl TrueTime {
         self.inner.lock().unwrap().pending_commits
     }
     pub fn mark_pending_start(&self) {
-        self.inner.lock().unwrap().pending_commits += 1;
+        let mut inner = self.inner.lock().unwrap();
+        inner.pending_commits = inner.pending_commits.saturating_add(1);
     }
     pub fn mark_pending_end(&self) {
         let mut inner = self.inner.lock().unwrap();
@@ -484,7 +525,7 @@ impl TrueTime {
         }
         let now = Instant::now();
         if inner.valid_anchor {
-            let predicted = self.evolve(&inner);
+            let predicted = self.evolve_at(&inner, now);
             let inter_earliest = predicted.earliest_ns.max(earliest_ns);
             let inter_latest = predicted.latest_ns.min(latest_ns);
             let inter_earliest = inter_earliest.max(inner.safe_earliest_ns);
@@ -492,6 +533,8 @@ impl TrueTime {
                 inner.valid_anchor = false;
                 inner.forced_state = Some(ClockState::Disrupted);
                 inner.epoch = inner.epoch.saturating_add(1);
+                drop(inner);
+                self.cv.notify_all();
                 return Err(ClockError::Disrupted);
             }
             let width = inter_latest as i128 - inter_earliest as i128;
@@ -499,6 +542,8 @@ impl TrueTime {
                 inner.valid_anchor = false;
                 inner.forced_state = Some(ClockState::Disrupted);
                 inner.epoch = inner.epoch.saturating_add(1);
+                drop(inner);
+                self.cv.notify_all();
                 return Err(ClockError::Disrupted);
             }
             inner.anchor = now;
@@ -509,9 +554,20 @@ impl TrueTime {
             if latest_ns < inner.safe_earliest_ns {
                 inner.forced_state = Some(ClockState::Disrupted);
                 inner.epoch = inner.epoch.saturating_add(1);
+                drop(inner);
+                self.cv.notify_all();
                 return Err(ClockError::Disrupted);
             }
             let earliest_ns = earliest_ns.max(inner.safe_earliest_ns);
+            let width = latest_ns as i128 - earliest_ns as i128;
+            if width < 0 || width > width_budget || width / 2 > error_budget {
+                inner.valid_anchor = false;
+                inner.forced_state = Some(ClockState::Disrupted);
+                inner.epoch = inner.epoch.saturating_add(1);
+                drop(inner);
+                self.cv.notify_all();
+                return Err(ClockError::Disrupted);
+            }
             inner.anchor = now;
             inner.anchor_earliest_ns = earliest_ns;
             inner.anchor_latest_ns = latest_ns;
@@ -520,8 +576,9 @@ impl TrueTime {
         }
         inner.forced_state = None;
         inner.free_running = false;
-        let interval = self.evolve(&inner);
+        let interval = self.evolve_at(&inner, now);
         drop(inner);
+        self.cv.notify_all();
         self.emit("sync", &interval, None, false, None);
         Ok(())
     }
@@ -534,6 +591,10 @@ impl TrueTime {
         inner.forced_state = None;
         inner.free_running = false;
         inner.epoch = inner.epoch.saturating_add(1);
+        let interval = self.evolve_at(&inner, Instant::now());
+        drop(inner);
+        self.cv.notify_all();
+        self.emit("reset", &interval, None, false, None);
         Ok(())
     }
     pub fn set_state(&self, state: ClockState) -> Result<(), ClockError> {
@@ -554,6 +615,7 @@ impl TrueTime {
         inner.forced_state = Some(state);
         let interval = self.evolve(&inner);
         drop(inner);
+        self.cv.notify_all();
         self.emit("state", &interval, None, false, None);
         Ok(())
     }
@@ -561,11 +623,11 @@ impl TrueTime {
         if !self.config.enabled {
             return Ok(self.sample().latest_ms());
         }
-        let interval = self.sample();
+        let mut inner = self.inner.lock().unwrap();
+        let interval = self.evolve_at(&inner, Instant::now());
         if !interval.trusted() {
             return Err(ClockError::Untrusted(interval.state));
         }
-        let mut inner = self.inner.lock().unwrap();
         let ts = interval
             .latest_ms()
             .max(inner.last_issued_ts_ms.saturating_add(1))
@@ -584,15 +646,18 @@ impl TrueTime {
         let limit = timeout_ms.unwrap_or(self.config.max_wait_ms);
         let commit_ns = commit_ts_ms.saturating_mul(1_000_000);
         let started = Instant::now();
+        let deadline = started + Duration::from_millis(limit);
+        let mut inner = self.inner.lock().unwrap();
         loop {
-            let interval = self.sample();
+            let now = Instant::now();
+            let interval = self.evolve_at(&inner, now);
             if !interval.trusted() {
+                drop(inner);
                 self.emit("reject", &interval, None, false, None);
                 return Err(ClockError::Untrusted(interval.state));
             }
             if interval.earliest_ns > commit_ns {
-                let waited = started.elapsed().as_millis() as u64;
-                let mut inner = self.inner.lock().unwrap();
+                let waited = now.saturating_duration_since(started).as_millis() as u64;
                 inner.last_commit_ts_ms = inner.last_commit_ts_ms.max(commit_ts_ms);
                 drop(inner);
                 self.emit(
@@ -604,18 +669,24 @@ impl TrueTime {
                 );
                 return Ok(waited);
             }
-            let waited_ms = started.elapsed().as_millis() as u64;
-            let remaining_budget = limit.saturating_sub(waited_ms);
-            if remaining_budget == 0 {
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                let waited_ms = started.elapsed().as_millis() as u64;
                 return Err(ClockError::Timeout {
                     waited_ms,
                     commit_ts_ms,
                 });
             }
-            let remaining_ns = (commit_ns as i128 - interval.earliest_ns as i128 + 1).max(1);
-            let wait_ms = ((remaining_ns + 999_999) / 1_000_000)
-                .clamp(1, remaining_budget.min(25) as i128) as u64;
-            thread::sleep(Duration::from_millis(wait_ms));
+            let delta_ns = (commit_ns as i128 - interval.earliest_ns as i128 + 1).max(1);
+            let rate = 1_000_000i128 - self.config.drift_ppm as i128;
+            let wait_ns =
+                ((delta_ns * 1_000_000 + rate - 1) / rate).clamp(1, i128::from(u64::MAX)) as u64;
+            let wait = Duration::from_nanos(wait_ns).min(remaining);
+            let (guard, _) = self
+                .cv
+                .wait_timeout(inner, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            inner = guard;
         }
     }
     pub fn wait_commit_and_timestamp(&self) -> Result<i64, ClockError> {
@@ -624,11 +695,13 @@ impl TrueTime {
         Ok(ts)
     }
     pub fn fencing_token(&self) -> Result<u64, ClockError> {
-        let interval = self.sample();
-        if !interval.trusted() {
-            return Err(ClockError::Untrusted(interval.state));
-        }
         let mut inner = self.inner.lock().unwrap();
+        if self.config.enabled {
+            let interval = self.evolve_at(&inner, Instant::now());
+            if !interval.trusted() {
+                return Err(ClockError::Untrusted(interval.state));
+            }
+        }
         let epoch_base = (inner.epoch.min(u32::MAX as u64)) << 32;
         let next = inner
             .last_token

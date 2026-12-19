@@ -47,6 +47,6 @@ How Redix works inside, and how its claims are tested.
 |---|---|---|
 | 12 | [Architecture overview](deep-dives/12-architecture.md) | The request path, sharded locking, the crate map, transactions. |
 | 13 | [Bounded-uncertainty clock](deep-dives/13-bounded-time.md) | TrueTime-style intervals, commit-wait, fencing leases. |
-| 14 | [Benchmarks](deep-dives/14-benchmarks.md) | Throughput results, how they were measured, and the test suites. |
+| 14 | [Benchmarks](deep-dives/14-benchmarks.md) | Throughput results, saved run data, measurement method, and the test suites. |
 
 For why the project exists, read the [Author's note](../AUTHOR-NOTE.md).

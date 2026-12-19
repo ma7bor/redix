@@ -1,6 +1,11 @@
 mod admin;
 mod client;
 mod cluster;
+mod command_docs_747;
+mod command_docs_812;
+mod command_meta;
+mod command_table_747;
+mod command_table_812;
 mod config;
 mod sentinel;
 mod support;
@@ -11,7 +16,7 @@ use rr_engine::Engine;
 use rr_kernel::Reply;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use support::bind_addr;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = Config::parse(std::env::args().skip(1))?;
@@ -34,6 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.rdb.as_deref(),
         clock,
     )?;
+    engine.set_compat(cfg.compat);
     if let Some(path) = &cfg.aclfile {
         engine.acl().load_file(path).map_err(|e| {
             format!(
@@ -56,10 +62,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         engine.follow_addr_with_port(host, *port, self_port)?;
     }
-    let replica_flag = Arc::new(AtomicBool::new(cfg.replica_of.is_some()));
+    let replica_flag = engine.replica_flag();
+    replica_flag.store(cfg.replica_of.is_some(), Ordering::Release);
     let master_addr: Arc<std::sync::Mutex<Option<(String, u16)>>> =
         Arc::new(std::sync::Mutex::new(cfg.replica_of.clone()));
     let mut config_map = cfg.map.clone();
+    config_map.insert(
+        "redis-compat-version".into(),
+        cfg.compat.as_str().as_bytes().to_vec(),
+    );
     if let Some(path) = &cfg.aclfile {
         config_map.insert("aclfile".into(), path.to_string_lossy().as_bytes().to_vec());
     }

@@ -1,4 +1,5 @@
 mod clock;
+mod config_info;
 
 use rr_commands::Op;
 use rr_engine::Engine;
@@ -95,6 +96,22 @@ impl Admin {
             config.insert(k.to_string(), v.as_bytes().to_vec());
         }
         config.extend(extra);
+        let maxmemory = config
+            .get("maxmemory")
+            .and_then(|v| rr_engine::parse_memory_bytes(v))
+            .unwrap_or(0);
+        config.insert("maxmemory".into(), maxmemory.to_string().into_bytes());
+        let policy = config
+            .get("maxmemory-policy")
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .and_then(rr_engine::MemoryPolicy::parse)
+            .unwrap_or(rr_engine::MemoryPolicy::NoEviction);
+        config.insert(
+            "maxmemory-policy".into(),
+            policy.as_str().as_bytes().to_vec(),
+        );
+        engine.set_maxmemory(maxmemory);
+        engine.set_maxmemory_policy(policy);
         Arc::new(Self {
             engine,
             replica,
@@ -113,6 +130,7 @@ impl Admin {
         if first.as_slice() == b"AUTH" {
             return None;
         }
+        self.engine.evict_if_needed();
         if first.as_slice() == b"ACL" {
             return Some(self.acl(user, a));
         }
@@ -132,7 +150,7 @@ impl Admin {
             return Some(Reply::err("ERR This instance has cluster support disabled"));
         }
         if first.as_slice() == b"MODULE" {
-            return Some(module_command(a));
+            return Some(module_command(&self.engine, a));
         }
         if first.as_slice() == b"FUNCTION" {
             return Some(self.function(a));
@@ -142,31 +160,6 @@ impl Admin {
             b"REDIX.CLOCK" | b"REDIX.LOCK" | b"TRUETIME"
         ) {
             return Some(clock::command(self, a));
-        }
-        if first.as_slice() == b"WAIT" && a.len() == 3 {
-            let num = integer(&a[1]).unwrap_or(-1);
-            let timeout = integer(&a[2]).unwrap_or(-1);
-            if num < 0 || timeout < 0 {
-                return Some(Reply::err("ERR timeout is negative"));
-            }
-            let n = self.engine.wait(num as usize, timeout as u64);
-            return Some(Reply::Int(n as i64));
-        }
-        if first.as_slice() == b"WAITAOF" && a.len() == 4 {
-            let local = integer(&a[1]).unwrap_or(0);
-            let replicas = integer(&a[2]).unwrap_or(0);
-            let timeout = integer(&a[3]).unwrap_or(0);
-            if local < 0 || replicas < 0 || timeout < 0 {
-                return Some(Reply::err("ERR timeout is negative"));
-            }
-            return Some(Reply::Array(vec![
-                Reply::Int(if local > 0 { 1 } else { 0 }),
-                Reply::Int(if replicas > 0 {
-                    self.engine.wait(replicas as usize, timeout as u64) as i64
-                } else {
-                    0
-                }),
-            ]));
         }
         if first.as_slice() == b"CLIENT" && a.len() >= 2 {
             let sub = a[1].to_ascii_uppercase();
@@ -425,159 +418,55 @@ impl Admin {
             _ => bad(),
         }
     }
-    fn config(&self, a: &Args) -> Reply {
-        let sub = a.get(1).map(|x| x.to_ascii_uppercase()).unwrap_or_default();
-        match sub.as_slice() {
-            b"GET" if a.len() >= 3 => {
-                let cfg = self.config.lock().unwrap();
-                let mut out = vec![];
-                for pat in &a[2..] {
-                    let p = pat.to_ascii_lowercase();
-                    for (k, v) in cfg.iter() {
-                        if glob(&p, k.as_bytes()) {
-                            out.push(Reply::bulk(k.as_str()));
-                            out.push(Reply::Bulk(v.clone()));
-                        }
-                    }
-                }
-                Reply::Array(out)
-            }
-            b"SET" if a.len() >= 4 && (a.len() - 2).is_multiple_of(2) => {
-                let mut cfg = self.config.lock().unwrap();
-                for pair in a[2..].chunks_exact(2) {
-                    let key = String::from_utf8_lossy(&pair[0]).to_ascii_lowercase();
-                    if key.starts_with("redix-clock-") || key.starts_with("redix-commit-wait") {
-                        return Reply::err("ERR clock configuration is immutable at runtime");
-                    }
-                    if key == "requirepass" {
-                        let pw = if pair[1].is_empty() {
-                            None
-                        } else {
-                            Some(pair[1].as_slice())
-                        };
-                        self.engine.acl().set_default_password(pw);
-                    }
-                    if key == "aclfile" {
-                        let p = String::from_utf8_lossy(&pair[1]).to_string();
-                        if p.is_empty() {
-                            self.engine.acl().set_file(None);
-                        } else {
-                            self.engine
-                                .acl()
-                                .set_file(Some(std::path::PathBuf::from(p)));
-                        }
-                    }
-                    cfg.insert(key, pair[1].clone());
-                }
-                OK
-            }
-            b"GETSET" | b"RESETSTAT" | b"REWRITE" => OK,
-            _ => Reply::err(
-                "ERR unknown subcommand or wrong number of arguments for 'config' command",
-            ),
-        }
-    }
-    fn info(&self, a: &Args) -> Reply {
-        let _ = a;
-        let role = if self.replica.load(Ordering::Acquire) {
-            "slave"
-        } else {
-            "master"
-        };
-        let last = self.last.load(Ordering::Acquire);
-        let cluster = self
-            .config
-            .lock()
-            .unwrap()
-            .get("cluster-enabled")
-            .is_some_and(|v| v == b"yes");
-        let mode = if cluster { "cluster" } else { "standalone" };
-        let runid = self.engine.replication_replid();
-        let offset = self.engine.replication_offset();
-        let mut repl = format!(
-            "# Replication\r\nrole:{role}\r\nconnected_slaves:",
-            role = role
-        );
-        let ports: Vec<u16> = self
-            .replica_ports
-            .lock()
-            .unwrap()
-            .values()
-            .copied()
-            .collect();
-        repl.push_str(&ports.len().to_string());
-        repl.push_str("\r\n");
-        for (i, port) in ports.iter().enumerate() {
-            repl.push_str(&format!(
-                "slave{i}:ip=127.0.0.1,port={port},state=online,offset={offset},lag=0\r\n"
-            ));
-        }
-        if role == "slave" {
-            let (host, port) = self
-                .master
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(|| ("127.0.0.1".into(), 0));
-            repl.push_str(&format!(
-                "master_host:{host}\r\nmaster_port:{port}\r\nmaster_link_status:up\r\nmaster_last_io_seconds_ago:0\r\nslave_read_repl_offset:{offset}\r\nslave_repl_offset:{offset}\r\nslave_priority:100\r\nmaster_replid:{runid}\r\nmaster_repl_offset:{offset}\r\n"
-            ));
-        } else {
-            repl.push_str(&format!(
-                "master_replid:{runid}\r\nmaster_repl_offset:{offset}\r\n"
-            ));
-        }
-        let cs = self.engine.clock().sample();
-        let cc = self.engine.clock().config();
-        let usable = !cc.enabled || cs.trusted();
-        let cinfo = format!(
-            "# Clock\r\nclock_mode:{}\r\nclock_state:{}\r\nclock_usable:{}\r\nclock_earliest_ns:{}\r\nclock_latest_ns:{}\r\nclock_sync_age_ms:{}\r\nclock_epoch:{}\r\n\r\n",
-            if cc.enabled { "bounded" } else { "legacy" },
-            cs.state.as_str(),
-            if usable { 1 } else { 0 },
-            cs.earliest_ns,
-            cs.latest_ns,
-            cs.sync_age_ms,
-            cs.epoch
-        );
-        let text = format!(
-            "# Server\r\nredis_version:7.4.7\r\nredis_mode:{mode}\r\nrun_id:{runid}\r\nprocess_id:{}\r\n\r\n# Clients\r\nconnected_clients:1\r\nmaxclients:256\r\n\r\n# Memory\r\nused_memory:0\r\nmaxmemory:0\r\nmaxmemory_policy:noeviction\r\n\r\n# Persistence\r\nloading:0\r\nrdb_bgsave_in_progress:0\r\nrdb_last_save_time:{last}\r\naof_enabled:{}\r\n\r\n{repl}\r\n{cinfo}# Stats\r\ntotal_connections_received:1\r\ntotal_commands_processed:0\r\nkeyspace_hits:0\r\nkeyspace_misses:0\r\n\r\n# Keyspace\r\n",
-            std::process::id(),
-            if self
-                .config
-                .lock()
-                .unwrap()
-                .get("appendonly")
-                .is_some_and(|v| v == b"yes")
-            {
-                1
-            } else {
-                0
-            },
-        );
-        Reply::Bulk(text.into_bytes())
-    }
     fn command(&self, a: &Args) -> Reply {
-        let sub = a.get(1).map(|x| x.to_ascii_uppercase()).unwrap_or_default();
+        let compat = self.engine.compat();
+        if a.len() == 1 {
+            return crate::command_meta::all(compat);
+        }
+        let sub = a[1].to_ascii_uppercase();
         match sub.as_slice() {
-            b"COUNT" => Reply::Int(250),
-            b"INFO" => Reply::Array(
-                a[2..]
-                    .iter()
-                    .map(|name| {
-                        Reply::Array(vec![
-                            Reply::Bulk(name.to_ascii_lowercase()),
-                            Reply::Int(-1),
-                            Reply::Array(vec![]),
-                            Reply::Int(0),
-                            Reply::Int(0),
-                            Reply::Int(0),
-                        ])
-                    })
-                    .collect(),
+            b"COUNT" if a.len() == 2 => Reply::Int(crate::command_meta::count(compat)),
+            b"INFO" => crate::command_meta::info(compat, &a[2..]),
+            b"DOCS" => crate::command_meta::docs(compat, &a[2..]),
+            b"LIST" if a.len() == 2 => crate::command_meta::list(compat),
+            b"GETKEYS" | b"GETKEYSANDFLAGS" if a.len() >= 3 => {
+                let args = a[3..].to_vec();
+                let Ok(op) = Op::parse([a[2].clone()].into_iter().chain(args).collect()) else {
+                    return Reply::err("ERR Invalid command specified");
+                };
+                let Some(keys) = op.keys() else {
+                    return Reply::err("ERR Invalid command specified");
+                };
+                if keys.is_empty() {
+                    return Reply::err("ERR Invalid arguments specified for command");
+                }
+                if sub.as_slice() == b"GETKEYS" {
+                    Reply::Array(keys.into_iter().map(|k| Reply::Bulk(k.to_vec())).collect())
+                } else {
+                    Reply::Array(
+                        keys.into_iter()
+                            .map(|k| {
+                                Reply::Array(vec![
+                                    Reply::Bulk(k.to_vec()),
+                                    Reply::Array(vec![Reply::bulk("RW")]),
+                                ])
+                            })
+                            .collect(),
+                    )
+                }
+            }
+            b"HELP" => Reply::Array(vec![
+                Reply::bulk("COMMAND <subcommand> [<arg> [value] [opt] ...]. Subcommands are:"),
+                Reply::bulk("COUNT"),
+                Reply::bulk("DOCS [<command-name> ...]"),
+                Reply::bulk("GETKEYS <command> [<arg> ...]"),
+                Reply::bulk("GETKEYSANDFLAGS <command> [<arg> ...]"),
+                Reply::bulk("INFO [<command-name> ...]"),
+                Reply::bulk("LIST"),
+            ]),
+            _ => Reply::err(
+                "ERR unknown subcommand or wrong number of arguments for 'command' command",
             ),
-            b"DOCS" => Reply::Array(vec![]),
-            _ => Reply::Array(vec![]),
         }
     }
 
@@ -699,35 +588,8 @@ impl Admin {
         }
     }
 }
-fn glob(pattern: &[u8], text: &[u8]) -> bool {
-    fn go(p: &[u8], t: &[u8], pi: usize, ti: usize, depth: usize) -> bool {
-        if depth > 128 {
-            return false;
-        }
-        if pi == p.len() {
-            return ti == t.len();
-        }
-        match p[pi] {
-            b'*' => {
-                let next = pi + 1;
-                if next == p.len() {
-                    return true;
-                }
-                for n in ti..=t.len() {
-                    if go(p, t, next, n, depth + 1) {
-                        return true;
-                    }
-                }
-                false
-            }
-            b'?' => ti < t.len() && go(p, t, pi + 1, ti + 1, depth + 1),
-            c => ti < t.len() && c == t[ti] && go(p, t, pi + 1, ti + 1, depth + 1),
-        }
-    }
-    go(pattern, text, 0, 0, 0)
-}
 
-fn module_command(a: &Args) -> Reply {
+fn module_command(engine: &Engine, a: &Args) -> Reply {
     let sub = a.get(1).map(|x| x.to_ascii_uppercase()).unwrap_or_default();
     match sub.as_slice() {
         b"LOAD" | b"LOADEX" => {
@@ -760,7 +622,11 @@ fn module_command(a: &Args) -> Reply {
             } else {
                 args.extend_from_slice(&a[3..]);
             }
-            match rr_modules::load_module(&path, args, configs) {
+            let result = rr_modules::load_module(&path, args, configs);
+            if rr_modules::commands_registered() {
+                engine.mark_modules_active();
+            }
+            match result {
                 Ok(_) => OK,
                 Err(e) => {
                     eprintln!("module load failed: {e}");

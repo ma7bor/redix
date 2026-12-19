@@ -14,9 +14,9 @@ pub struct Overlay<'a> {
     pub loading: bool,
     pub base: Base<'a>,
     pub changes: Changes,
-    pub pubsub: &'a PubSub,
-    pub acl: &'a Acl,
-    pub scripts: &'a ScriptHub,
+    pub engine: &'a Engine,
+    pub repl_woff: u64,
+    pub aof_woff: u64,
     pub user: String,
     pub acl_prechecked: bool,
     pub writes: u64,
@@ -34,11 +34,20 @@ impl Dataset for Overlay<'_> {
     }
     fn view_db(&self, db: u8, k: &[u8]) -> Option<&Entry> {
         let entry = self.raw_entry(&(db, k.to_vec()))?;
-        ((self.bounded && !self.clock_trusted) || entry.alive(self.now)).then_some(entry)
+        let visible = (self.bounded && !self.clock_trusted) || entry.alive(self.now);
+        if visible {
+            self.engine.touch_access(db, k);
+        }
+        visible.then_some(entry)
     }
     fn put_db(&mut self, db: u8, k: &[u8], v: Option<Entry>) {
         self.writes += 1;
-        self.changes.insert((db, k.to_vec()), v);
+        let id = (db, k.to_vec());
+        match &v {
+            Some(_) => self.engine.touch_access(db, k),
+            None => self.engine.forget_access(&id),
+        }
+        self.changes.insert(id, v);
     }
     fn keys(&mut self, all: bool) -> Vec<(u8, Vec<u8>)> {
         let db = (!all).then_some(self.db);
@@ -82,7 +91,9 @@ impl Dataset for Overlay<'_> {
         out
     }
     fn remove_db_key(&mut self, db: u8, k: Vec<u8>) {
-        self.changes.insert((db, k), None);
+        let id = (db, k);
+        self.engine.forget_access(&id);
+        self.changes.insert(id, None);
     }
     fn db(&self) -> u8 {
         self.db
@@ -91,7 +102,31 @@ impl Dataset for Overlay<'_> {
         self.db = db;
     }
     fn publish(&mut self, channel: &[u8], message: &[u8]) -> i64 {
-        self.pubsub.publish(channel, message)
+        self.engine.publish_local(channel, message)
+    }
+    fn replica_mode(&self) -> bool {
+        self.engine.is_replica()
+    }
+    fn aof_enabled(&self) -> bool {
+        self.engine.aof_enabled()
+    }
+    fn wait_offset(&self) -> u64 {
+        self.repl_woff
+    }
+    fn aof_offset(&self) -> u64 {
+        self.aof_woff
+    }
+    fn replica_acks_at(&self, offset: u64) -> usize {
+        self.engine.replica_acks(offset)
+    }
+    fn aof_replica_acks_at(&self, offset: u64) -> usize {
+        self.engine.aof_replica_acks(offset)
+    }
+    fn local_aof_synced_at(&self, offset: u64) -> bool {
+        self.engine.local_aof_synced(offset)
+    }
+    fn compat_version(&self) -> rr_kernel::RedisCompat {
+        self.engine.compat()
     }
 }
 fn xadd_auto_id(op: &Op) -> bool {
@@ -121,7 +156,10 @@ fn xadd_auto_id(op: &Op) -> bool {
 fn clock_dependent(op: &Op) -> bool {
     match op.name.as_str() {
         "TIME" | "SETEX" | "PSETEX" | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "TTL"
-        | "PTTL" | "EXPIRETIME" | "PEXPIRETIME" | "RESTORE" => true,
+        | "PTTL" | "EXPIRETIME" | "PEXPIRETIME" | "RESTORE" | "HEXPIRE" | "HPEXPIRE"
+        | "HEXPIREAT" | "HPEXPIREAT" | "HTTL" | "HPTTL" | "HEXPIRETIME" | "HPEXPIRETIME"
+        | "HPERSIST" | "HSETEX" | "HGETEX" | "HGETDEL" | "XACKDEL" | "XDELEX" | "XNACK"
+        | "XCFGSET" => true,
         "SET" => op.args.iter().skip(2).any(|x| {
             matches!(
                 x.to_ascii_uppercase().as_slice(),
@@ -172,7 +210,10 @@ impl Overlay<'_> {
             return None;
         }
         let name = op.name.as_str();
-        if matches!(name, "PING" | "ECHO" | "SELECT" | "UNWATCH") {
+        if matches!(
+            name,
+            "PING" | "ECHO" | "SELECT" | "UNWATCH" | "WAIT" | "WAITAOF"
+        ) {
             return None;
         }
         if clock_dependent(op) {
@@ -247,17 +288,23 @@ impl Overlay<'_> {
         }
     }
     pub fn apply(&mut self, op: &Op) -> Reply {
+        if rr_commands::requires_8_12(&op.name) && !self.engine.compat().supports_8_12() {
+            return rr_commands::unknown_command(&op.name, &op.args);
+        }
         if op.name == "__ACL_CHANGED__" {
             return Reply::err(
                 "NOPERM ACLs rules changed between the moment the transaction was accumulated and the EXEC call. This command is no longer allowed for the following reason: no permission to execute the command or subcommand",
             );
         }
         if !self.acl_prechecked
-            && let Err(e) = self.acl.authorize_op(&self.user, op)
+            && let Err(e) = self.engine.acl().authorize_op(&self.user, op)
         {
             return e;
         }
         if let Some(err) = self.gate_error(op) {
+            return err;
+        }
+        if let Some(err) = self.enforce_memory(op) {
             return err;
         }
         if op.name == "FUNCTION" {
@@ -289,7 +336,7 @@ impl Overlay<'_> {
             }
             let keys = a[2..2 + n].to_vec();
             let argv = a[2 + n..].to_vec();
-            let Some((code, no_writes)) = self.scripts.function_code(&name) else {
+            let Some((code, no_writes)) = self.engine.scripts().function_code(&name) else {
                 return Reply::err("ERR Function not found");
             };
             if op.name == "FCALL_RO" && !no_writes {
@@ -298,7 +345,7 @@ impl Overlay<'_> {
                 );
             }
             let readonly = op.name == "FCALL_RO" || no_writes;
-            let (id, kill, wrote) = self.scripts.begin();
+            let (id, kill, wrote) = self.engine.scripts().begin();
             let kill_hook = kill.clone();
             let wrote_hook = wrote.clone();
             let result = rr_scripting::call_function(
@@ -314,7 +361,9 @@ impl Overlay<'_> {
                             );
                         }
                         let before = self.writes;
-                        let r = if let Err(e) = self.acl.authorize_op(&self.user, &x) {
+                        let r = if let Err(e) = self.engine.acl().authorize_op(&self.user, &x) {
+                            e
+                        } else if let Some(e) = self.enforce_memory(&x) {
                             e
                         } else {
                             x.run(self, self.now)
@@ -329,23 +378,23 @@ impl Overlay<'_> {
                 Some(kill_hook),
                 Some(wrote_hook.clone()),
             );
-            self.scripts.end(id);
+            self.engine.scripts().end(id);
             result
         } else if op.name == "EVAL" || op.name == "EVALSHA" {
             let script = if op.name == "EVAL" {
                 let bytes = op.args[0].clone();
-                self.scripts.load(&bytes);
+                self.engine.scripts().load(&bytes);
                 bytes
             } else {
                 let hash = String::from_utf8_lossy(&op.args[0]).to_ascii_lowercase();
-                match self.scripts.get(&hash) {
+                match self.engine.scripts().get(&hash) {
                     Some(s) => s,
                     None => {
                         return Reply::err("NOSCRIPT No matching script. Please use EVAL.");
                     }
                 }
             };
-            let (id, kill, wrote) = self.scripts.begin();
+            let (id, kill, wrote) = self.engine.scripts().begin();
             let kill_hook = kill.clone();
             let wrote_hook = wrote.clone();
             let result = rr_scripting::eval_script(
@@ -354,7 +403,9 @@ impl Overlay<'_> {
                 |a| match Op::parse(a) {
                     Ok(x) => {
                         let before = self.writes;
-                        let r = if let Err(e) = self.acl.authorize_op(&self.user, &x) {
+                        let r = if let Err(e) = self.engine.acl().authorize_op(&self.user, &x) {
+                            e
+                        } else if let Some(e) = self.enforce_memory(&x) {
                             e
                         } else {
                             x.run(self, self.now)
@@ -369,7 +420,7 @@ impl Overlay<'_> {
                 Some(kill_hook),
                 Some(wrote_hook),
             );
-            self.scripts.end(id);
+            self.engine.scripts().end(id);
             result
         } else {
             op.run(self, self.now)

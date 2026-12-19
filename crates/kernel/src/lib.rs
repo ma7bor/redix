@@ -1,9 +1,13 @@
 //! Only binary identifiers and strongly typed coordinates belong here.
+mod compat;
 mod truetime;
+mod wait;
+pub use compat::RedisCompat;
 pub use truetime::{
     ClockError, ClockInterval, ClockState, LeapHandling, TimeBounds, TrueTime, TrueTimeConfig,
     monotonic_unix_ms,
 };
+pub use wait::wait_until;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Key<'a> {
     pub db: u32,
@@ -23,6 +27,9 @@ pub struct UnixMillis(pub u64);
 pub struct LogSequence(pub u64);
 
 pub type Args = Vec<Vec<u8>>;
+/// Payloads at or above this size are written with vectored I/O directly
+/// from the immutable entry instead of copying into the reply buffer.
+pub const SHARED_REPLY_MIN: usize = 16 * 1024;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
     Simple(String),
@@ -59,6 +66,7 @@ impl Reply {
 pub const OK: Reply = Reply::Status("OK");
 /// Fast, process-seeded key hash used for shard and page placement.
 /// Dictionary collision resistance remains with the standard `HashMap` hasher.
+#[inline]
 pub fn key_hash(db: u8, key: &[u8]) -> u64 {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
@@ -70,20 +78,53 @@ pub fn key_hash(db: u8, key: &[u8]) -> u64 {
         h.finish()
     });
     let mut h = seed ^ (db as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (key.len() as u64);
-    let mut chunks = key.chunks_exact(8);
-    for chunk in &mut chunks {
-        let v = u64::from_le_bytes(chunk.try_into().unwrap());
-        h = (h ^ v).wrapping_mul(0xa076_1d64_78bd_642f);
+    let tail;
+    if key.len() == 16 {
+        let (prefix, suffix) = key.split_at(8);
+        let a = u64::from_le_bytes(prefix.try_into().unwrap());
+        let b = u64::from_le_bytes(suffix.try_into().unwrap());
+        h = (h ^ a).wrapping_mul(0xa076_1d64_78bd_642f);
         h ^= h >> 32;
-    }
-    let mut tail = 0u64;
-    for &b in chunks.remainder() {
-        tail = (tail << 8) | b as u64;
+        h = (h ^ b).wrapping_mul(0xa076_1d64_78bd_642f);
+        h ^= h >> 32;
+        tail = 0;
+    } else {
+        let mut chunks = key.chunks_exact(8);
+        for chunk in &mut chunks {
+            let v = u64::from_le_bytes(chunk.try_into().unwrap());
+            h = (h ^ v).wrapping_mul(0xa076_1d64_78bd_642f);
+            h ^= h >> 32;
+        }
+        let mut t = 0u64;
+        for &byte in chunks.remainder() {
+            t = (t << 8) | byte as u64;
+        }
+        tail = t;
     }
     h = (h ^ tail.wrapping_mul(0xe703_7ed1_a0b4_28db)).wrapping_mul(0x8ebc_6af0_9c88_c6e3);
     h ^= h >> 32;
     h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     h ^ (h >> 29)
+}
+/// Append a small payload without a generic memcpy call on common 64-byte
+/// values; larger payloads retain the optimized slice copy path.
+#[inline(always)]
+pub fn extend_bytes(dst: &mut Vec<u8>, src: &[u8]) {
+    if src.len() <= 128 {
+        let mut chunks = src.chunks_exact(16);
+        for chunk in &mut chunks {
+            let part: [u8; 16] = match chunk.try_into() {
+                Ok(part) => part,
+                Err(_) => unreachable!(),
+            };
+            dst.extend_from_slice(&part);
+        }
+        for &byte in chunks.remainder() {
+            dst.push(byte);
+        }
+    } else {
+        dst.extend_from_slice(src);
+    }
 }
 pub fn integer(b: &[u8]) -> Option<i64> {
     let (neg, digits) = match b {

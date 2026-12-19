@@ -367,6 +367,7 @@ pub(crate) fn decode(tag: u8, r: &mut &[u8]) -> io::Result<Data> {
         max_deleted_id,
         entries_added,
         groups,
+        ..StreamData::default()
     }))
 }
 

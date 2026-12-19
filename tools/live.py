@@ -81,6 +81,50 @@ def stress(port):
     assert a('GET','counter')==b'480'
     a.close();b.close()
     print('PASS pipelining, Lua, WATCH, RESP3, 240 EXEC / 240 coherent reads, 480 increments')
+def memory(port):
+    c=Client(port)
+    c('FLUSHALL')
+    v=b'x'*100
+    assert c('CONFIG','GET','maxmemory')==[b'maxmemory',b'0']
+    assert c('SET','m',v)==b'+OK'
+    info=c('INFO','memory').decode()
+    used=int([x for x in info.splitlines() if x.startswith('used_memory:')][0].split(':')[1])
+    assert used==c('MEMORY','USAGE','m')==len(v)+1+64,(used,info)
+    assert c('CONFIG','SET','maxmemory','bogus').startswith(b'-ERR')
+    assert c('CONFIG','SET','maxmemory-policy','bogus').startswith(b'-ERR')
+    assert c('CONFIG','SET','maxmemory','500')==b'+OK'
+    assert c('CONFIG','GET','maxmemory')==[b'maxmemory',b'500']
+    assert c('CONFIG','SET','maxmemory-policy','allkeys-lru')==b'+OK'
+    assert c('FLUSHALL')==b'+OK'
+    assert c('SET','a',v)==b'+OK' and c('SET','b',v)==b'+OK' and c('SET','c',v)==b'+OK'
+    assert c('GET','a')==v
+    assert c('SET','d',v)==b'+OK' and c('PING')==b'+PONG'
+    assert c('MGET','a','b','c','d')==[v,None,v,v]
+    info=c('INFO','memory').decode()
+    assert 'maxmemory:500' in info and 'maxmemory_policy:allkeys-lru' in info,info
+    assert c('MULTI')==b'+OK'
+    assert c('SET','e',v)==b'+QUEUED' and c('SET','f',v)==b'+QUEUED'
+    assert c('EXEC')==[b'+OK',b'+OK']
+    info=c('INFO','memory').decode()
+    used=int([x for x in info.splitlines() if x.startswith('used_memory:')][0].split(':')[1])
+    assert used<=500 and 'maxmemory:500' in info,info
+    assert c('DBSIZE')==3
+    assert c('CONFIG','SET','maxmemory-policy','noeviction')==b'+OK'
+    assert c('CONFIG','SET','maxmemory','400')==b'+OK'
+    assert c('SET','oom',v).startswith(b'-OOM command not allowed when used memory >')
+    assert c('EVAL',"return redis.call('set',KEYS[1],ARGV[1])",1,'oomlua',v).startswith(b'-OOM command not allowed when used memory >')
+    before=c('DBSIZE')
+    assert c('MULTI')==b'+OK'
+    assert c('SET','oomq',v).startswith(b'-OOM command not allowed when used memory >')
+    assert c('DEL','a')==b'+QUEUED'
+    assert c('EXEC').startswith(b'-EXECABORT')
+    assert c('DBSIZE')==before
+    assert c('EVAL','return redis.call("get",KEYS[1])',1,'a') in (None,v)
+    assert c('CONFIG','SET','maxmemory','0')==b'+OK'
+    assert c('CONFIG','GET','maxmemory-policy')==[b'maxmemory-policy',b'noeviction']
+    c('FLUSHALL')
+    c.close()
+    print('PASS CONFIG/INFO maxmemory, LRU eviction, MULTI eviction, MEMORY USAGE')
 def compare(port,folder):
     path=folder/'redis.sock'
     p=sp.Popen([os.environ['RR_REFERENCE'],'--port','0','--unixsocket',str(path),'--save','','--appendonly','no','--dir',str(folder)],stdout=sp.DEVNULL)
@@ -103,6 +147,7 @@ if __name__=='__main__':
         with running('--shards','4') as port:
             if os.environ.get('RR_REFERENCE'):compare(port,root)
             stress(port)
+            memory(port)
         with running('--journal',file,'--shards','4') as port:
             a=Client(port)
             a('MULTI');a('MSET','a','1','b','2');a('HSET','h','k','v');assert a('EXEC')==[b'+OK',1]
@@ -115,3 +160,55 @@ if __name__=='__main__':
         result=sp.run([binary,'--port','0','--journal',file],capture_output=True,timeout=5)
         assert result.returncode and b'invalid or incomplete journal record' in result.stderr,result
         print('PASS kill/restart, shard-count change, expiry, checksum rejection')
+        evfile=root/'evict.rrj'
+        v=b'y'*100
+        with running('--journal',evfile,'--shards','4') as port:
+            c=Client(port)
+            assert c('CONFIG','SET','maxmemory','500')==b'+OK'
+            assert c('CONFIG','SET','maxmemory-policy','allkeys-lru')==b'+OK'
+            assert c('SET','a',v)==b'+OK' and c('SET','b',v)==b'+OK' and c('SET','c',v)==b'+OK'
+            assert c('GET','a')==v
+            assert c('SET','d',v)==b'+OK' and c('PING')==b'+PONG'
+            assert c('MGET','a','b','c','d')==[v,None,v,v]
+            c.close()
+        time.sleep(.05)
+        with running('--journal',evfile,'--shards','2') as port:
+            c=Client(port)
+            assert c('MGET','a','b','c','d')==[v,None,v,v]
+            c.close()
+        print('PASS journaled eviction survives restart and shard-count change')
+        aoffile=root/'evict.aof'
+        with running('--aof',aoffile,'--shards','4') as port:
+            c=Client(port)
+            assert c('CONFIG','SET','maxmemory','500')==b'+OK'
+            assert c('CONFIG','SET','maxmemory-policy','allkeys-lru')==b'+OK'
+            assert c('SET','a',v)==b'+OK' and c('SET','b',v)==b'+OK' and c('SET','c',v)==b'+OK'
+            assert c('GET','a')==v
+            assert c('SET','d',v)==b'+OK' and c('PING')==b'+PONG'
+            assert c('MGET','a','b','c','d')==[v,None,v,v]
+            c.close()
+        time.sleep(.05)
+        with running('--aof',aoffile,'--shards','2') as port:
+            c=Client(port)
+            assert c('MGET','a','b','c','d')==[v,None,v,v]
+            c.close()
+        print('PASS AOF eviction survives restart and shard-count change')
+        with running('--shards','4') as source:
+            c=Client(source)
+            assert c('CONFIG','SET','maxmemory','500')==b'+OK'
+            assert c('CONFIG','SET','maxmemory-policy','allkeys-lru')==b'+OK'
+            assert c('SET','a',v)==b'+OK' and c('SET','b',v)==b'+OK' and c('SET','c',v)==b'+OK'
+            assert c('GET','a')==v
+            assert c('SET','d',v)==b'+OK' and c('PING')==b'+PONG'
+            assert c('MGET','a','b','c','d')==[v,None,v,v]
+            with running('--replica-of',str(source),'--shards','2') as replica:
+                r=Client(replica)
+                assert r('MGET','a','b','c','d')==[v,None,v,v]
+                assert c('SET','e',v)==b'+OK' and c('PING')==b'+PONG'
+                for _ in range(200):
+                    if r('MGET','b','c','d','e')==[None,v,v,v]:break
+                    time.sleep(.02)
+                assert r('MGET','a','b','c','d','e')==[None,None,v,v,v]
+                r.close()
+            c.close()
+        print('PASS replication of evicted deletions, atomic snapshot and live updates')

@@ -12,6 +12,15 @@ use std::collections::BTreeSet;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[inline(always)]
+fn command3(bytes: &[u8], expected: [u8; 3]) -> bool {
+    if bytes.len() != 3 {
+        return false;
+    }
+    let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
+    let target = u32::from_le_bytes([expected[0], expected[1], expected[2], 0]);
+    (word & 0x00DF_DFDF) == target
+}
 fn upper_cow(b: &[u8]) -> Cow<'_, str> {
     match std::str::from_utf8(b) {
         Ok(text) if !text.bytes().any(|c| c.is_ascii_lowercase()) => Cow::Borrowed(text),
@@ -84,6 +93,9 @@ impl Backend for Adapter {
         }
         self.conn.execute_prechecked(user, db, ops, exec)
     }
+    fn queue_check(&mut self, db: u8, op: &Op) -> Option<Reply> {
+        self.conn.check_queue_oom(db, op)
+    }
 }
 struct Sink(Outbound);
 impl PushSink for Sink {
@@ -94,6 +106,7 @@ impl PushSink for Sink {
 pub(crate) struct Client {
     session: Session<Adapter>,
     admin: Arc<Admin>,
+    acl: Arc<rr_engine::Acl>,
     id: u64,
     user: String,
     acl_gen: u64,
@@ -105,6 +118,7 @@ pub(crate) struct Client {
     cluster: Option<Arc<cluster::Cluster>>,
     flags: Arc<ClientFlags>,
     replica_port: u16,
+    fast_ok: bool,
 }
 impl Client {
     fn new(
@@ -114,13 +128,14 @@ impl Client {
         cluster: Option<Arc<cluster::Cluster>>,
         flags: Arc<ClientFlags>,
     ) -> Self {
-        let acl = admin.engine.acl();
+        let acl = admin.engine.acl().clone();
         let acl_gen = acl.generation();
         let unrestricted = acl.is_unrestricted("default");
         let authed = acl.default_nopass();
-        Self {
+        let mut client = Self {
             session,
             admin,
+            acl,
             id,
             user: "default".into(),
             acl_gen,
@@ -132,14 +147,26 @@ impl Client {
             cluster,
             flags,
             replica_port: 0,
-        }
+            fast_ok: false,
+        };
+        client.refresh_fast_ok();
+        client
+    }
+    #[inline]
+    fn refresh_fast_ok(&mut self) {
+        self.fast_ok = !self.session.in_multi()
+            && self.channels.is_empty()
+            && self.patterns.is_empty()
+            && self.cluster.is_none()
+            && self.authed
+            && self.unrestricted;
     }
     fn set_user(&mut self, user: String) {
         self.session.backend_mut().user = user.clone();
-        let acl = self.admin.engine.acl();
-        self.acl_gen = acl.generation();
-        self.unrestricted = acl.is_unrestricted(&user);
+        self.acl_gen = self.acl.generation();
+        self.unrestricted = self.acl.is_unrestricted(&user);
         self.user = user;
+        self.refresh_fast_ok();
     }
     fn clear_subs(&mut self) {
         self.admin.unregister_client(self.id);
@@ -150,6 +177,7 @@ impl Client {
         for p in std::mem::take(&mut self.patterns) {
             pubsub.punsubscribe(self.id, &p);
         }
+        self.refresh_fast_ok();
     }
     fn total_subs(&self) -> i64 {
         (self.channels.len() + self.patterns.len()) as i64
@@ -296,22 +324,28 @@ impl Client {
         }
     }
 }
+impl Client {
+    #[inline]
+    fn fast_ready(&self) -> bool {
+        self.fast_ok && self.acl_gen == self.acl.generation()
+    }
+}
 impl Drop for Client {
     fn drop(&mut self) {
         self.admin.engine.pubsub().disconnect(self.id);
     }
 }
 impl rr_transport::Client for Client {
-    fn takeover(&mut self, a: &Args, socket: &std::net::TcpStream) -> io::Result<bool> {
-        if !self.session.in_multi()
-            && !self.admin.replica.load(Ordering::Acquire)
-            && a.len() == 3
+    fn takeover(&mut self, a: &[&[u8]], socket: &std::net::TcpStream) -> io::Result<bool> {
+        if a.len() == 3
             && a[0].eq_ignore_ascii_case(b"PSYNC")
+            && !self.session.in_multi()
+            && !self.admin.replica.load(Ordering::Acquire)
         {
             self.admin
                 .register_replica(self.id, socket.try_clone()?, self.replica_port);
-            let replid = &a[1];
-            let offset = integer(&a[2]).unwrap_or(-1);
+            let replid = a[1];
+            let offset = integer(a[2]).unwrap_or(-1);
             self.admin
                 .engine
                 .psync(socket.try_clone()?, replid, offset)?;
@@ -321,6 +355,65 @@ impl rr_transport::Client for Client {
     }
     fn attach(&mut self, outbound: Outbound) {
         self.sink = Some(Arc::new(Sink(outbound)));
+    }
+    fn request_frame(
+        &mut self,
+        frame: &rr_resp::SmallFrame<'_>,
+        p: &mut Protocol,
+        out: &mut rr_transport::Output,
+    ) -> io::Result<bool> {
+        let n = frame.len();
+        if n == 2 && frame.get(0).is_some_and(|c| command3(c, *b"GET")) && self.fast_ready() {
+            let key = frame.get(1).unwrap();
+            let db = self.session.db();
+            let protocol = *p;
+            let handled = self
+                .session
+                .backend()
+                .conn
+                .try_fast_get(db, key, |read| match read {
+                    rr_engine::FastRead::Missing => {
+                        out.bytes_mut().extend_from_slice(match protocol {
+                            Protocol::Resp3 => b"_\r\n",
+                            Protocol::Resp2 => b"$-1\r\n",
+                        });
+                    }
+                    rr_engine::FastRead::String(value) => {
+                        rr_resp::write_bulk(out.bytes_mut(), value);
+                    }
+                    rr_engine::FastRead::SharedString(entry) => {
+                        rr_resp::write_bulk_header(out.bytes_mut(), entry.bytes().len());
+                        out.push_shared(entry);
+                        out.bytes_mut().extend_from_slice(b"\r\n");
+                    }
+                    rr_engine::FastRead::WrongType => {
+                        out.bytes_mut().push(b'-');
+                        out.bytes_mut()
+                            .extend_from_slice(rr_commands::WRONGTYPE.as_bytes());
+                        out.bytes_mut().extend_from_slice(b"\r\n");
+                    }
+                });
+            if handled.is_some() {
+                return Ok(false);
+            }
+        } else if n == 3 && frame.get(0).is_some_and(|c| command3(c, *b"SET")) && self.fast_ready()
+        {
+            let key = frame.get(1).unwrap();
+            let value = frame.get(2).unwrap();
+            let db = self.session.db();
+            if self
+                .session
+                .backend_mut()
+                .conn
+                .fast_set_string(db, key, value)
+            {
+                out.bytes_mut().extend_from_slice(b"+OK\r\n");
+                return Ok(false);
+            }
+        }
+        let (reply, end) = self.request(frame.to_owned(), p);
+        rr_resp::write(out, *p, &reply)?;
+        Ok(end)
     }
     fn request(&mut self, mut args: Args, p: &mut Protocol) -> (Reply, bool) {
         let mut name: Cow<'_, str> = upper_cow(args.first().map(Vec::as_slice).unwrap_or(b""));
@@ -379,6 +472,7 @@ impl rr_transport::Client for Client {
                 Ok(u) => {
                     self.set_user(u);
                     self.authed = true;
+                    self.refresh_fast_ok();
                     Reply::Status("OK")
                 }
                 Err(e) => {
@@ -403,6 +497,7 @@ impl rr_transport::Client for Client {
             let r = self.session.reset();
             self.set_user("default".into());
             self.authed = self.admin.engine.acl().default_nopass();
+            self.refresh_fast_ok();
             set_proto(self, p);
             return (r, false);
         }
@@ -416,6 +511,7 @@ impl rr_transport::Client for Client {
                         Ok(u) => {
                             self.set_user(u);
                             self.authed = true;
+                            self.refresh_fast_ok();
                         }
                         Err(e) => return (e, false),
                     }
@@ -434,7 +530,7 @@ impl rr_transport::Client for Client {
             self.replica_port = p as u16;
         }
         if !args.is_empty() {
-            let acl = self.admin.engine.acl();
+            let acl = self.admin.engine.acl().clone();
             if !self.authed
                 && !matches!(name.as_ref(), "AUTH" | "HELLO" | "QUIT" | "RESET")
                 && !acl.default_nopass()
@@ -445,6 +541,7 @@ impl rr_transport::Client for Client {
             if generation != self.acl_gen {
                 self.acl_gen = generation;
                 self.unrestricted = acl.is_unrestricted(&self.user);
+                self.refresh_fast_ok();
             }
             if !matches!(name.as_ref(), "HELLO" | "AUTH") && !self.unrestricted {
                 let context = if self.session.in_multi() {
@@ -587,6 +684,7 @@ impl rr_transport::Client for Client {
                 "SUBSCRIBE" | "UNSUBSCRIBE" | "PSUBSCRIBE" | "PUNSUBSCRIBE" | "PUBSUB"
             ) && let Some(r) = self.pubsub_command(name.as_ref(), &args)
             {
+                self.refresh_fast_ok();
                 set_proto(self, p);
                 return (r, false);
             }
@@ -631,6 +729,7 @@ impl rr_transport::Client for Client {
             }
         }
         let r = self.session.request(args);
+        self.refresh_fast_ok();
         set_proto(self, p);
         (r, self.session.quit)
     }

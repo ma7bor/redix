@@ -1,5 +1,5 @@
 use crate::operation::*;
-use rr_kernel::{Args, Reply as R};
+use rr_kernel::{Args, Reply as R, integer};
 use std::time::Duration;
 pub fn parse_timeout(b: &[u8]) -> Result<Duration, R> {
     let s =
@@ -15,8 +15,92 @@ pub fn parse_timeout(b: &[u8]) -> Result<Duration, R> {
 fn op(args: &[&[u8]]) -> Vec<Vec<u8>> {
     args.iter().map(|x| x.to_vec()).collect()
 }
+
+const WAIT_REPLICA: &str = "ERR WAIT cannot be used with replica instances. Please also note that since Redis 4.0 if a replica is configured to be writable (which is not the default) writes to replicas are just local and are not propagated.";
+const WAITAOF_REPLICA: &str = "ERR WAITAOF cannot be used with replica instances. Please also note that writes to replicas are just local and are not propagated.";
+const WAITAOF_DISABLED: &str =
+    "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.";
+#[derive(Clone, Copy, Debug)]
+pub struct WaitSpec {
+    pub numreplicas: i64,
+    pub timeout_ms: u64,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct WaitAofSpec {
+    pub numlocal: i64,
+    pub numreplicas: i64,
+    pub timeout_ms: u64,
+}
+fn timeout_ms(raw: &[u8]) -> Result<u64, R> {
+    let tval =
+        integer(raw).ok_or_else(|| R::err("ERR timeout is not an integer or out of range"))?;
+    if tval < 0 {
+        return Err(R::err("ERR timeout is negative"));
+    }
+    if tval > 0 {
+        let now = rr_kernel::monotonic_unix_ms();
+        if tval as u64 > (i64::MAX as u64).saturating_sub(now) {
+            return Err(R::err("ERR timeout is out of range"));
+        }
+    }
+    Ok(tval as u64)
+}
+pub fn parse_wait_args(a: &Args, replica: bool) -> Result<WaitSpec, R> {
+    if replica {
+        return Err(R::err(WAIT_REPLICA));
+    }
+    let [numreplicas, timeout] = a.as_slice() else {
+        return Err(R::err("ERR wrong number of arguments for 'wait' command"));
+    };
+    Ok(WaitSpec {
+        numreplicas: num(numreplicas)?,
+        timeout_ms: timeout_ms(timeout)?,
+    })
+}
+pub fn parse_waitaof_args(a: &Args, replica: bool, aof_enabled: bool) -> Result<WaitAofSpec, R> {
+    let [numlocal, numreplicas, timeout] = a.as_slice() else {
+        return Err(R::err(
+            "ERR wrong number of arguments for 'waitaof' command",
+        ));
+    };
+    let numlocal = num(numlocal)?;
+    if !(0..=1).contains(&numlocal) {
+        return Err(R::err(
+            "ERR value is out of range, value must between 0 and 1",
+        ));
+    }
+    let numreplicas = num(numreplicas)?;
+    if numreplicas < 0 {
+        return Err(R::err("ERR value is out of range, must be positive"));
+    }
+    let timeout_ms = timeout_ms(timeout)?;
+    if replica {
+        return Err(R::err(WAITAOF_REPLICA));
+    }
+    if numlocal > 0 && !aof_enabled {
+        return Err(R::err(WAITAOF_DISABLED));
+    }
+    Ok(WaitAofSpec {
+        numlocal,
+        numreplicas,
+        timeout_ms,
+    })
+}
+fn wait_nonblocking(a: &Args, s: &(impl Dataset + ?Sized)) -> Result<R, R> {
+    let _spec = parse_wait_args(a, s.replica_mode())?;
+    Ok(R::number(s.replica_acks_at(s.wait_offset())))
+}
+fn waitaof_nonblocking(a: &Args, s: &(impl Dataset + ?Sized)) -> Result<R, R> {
+    let _spec = parse_waitaof_args(a, s.replica_mode(), s.aof_enabled())?;
+    Ok(R::Array(vec![
+        R::Int(s.local_aof_synced_at(s.aof_offset()) as i64),
+        R::Int(s.aof_replica_acks_at(s.wait_offset()) as i64),
+    ]))
+}
 pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Result<R, R> {
     match name {
+        "WAIT" => wait_nonblocking(a, s),
+        "WAITAOF" => waitaof_nonblocking(a, s),
         "BLPOP" | "BRPOP" => {
             let _ = parse_timeout(&a[a.len() - 1])?;
             let (inner, from_left) = (if name == "BLPOP" { "LPOP" } else { "RPOP" }, true);

@@ -5,6 +5,9 @@ pub trait Backend {
     fn watch(&mut self, db: u8, keys: &[Vec<u8>]);
     fn clear(&mut self);
     fn run(&mut self, db: u8, ops: Vec<Op>, exec: bool) -> R;
+    fn queue_check(&mut self, _db: u8, _op: &Op) -> Option<R> {
+        None
+    }
 }
 #[derive(Default)]
 struct Queue {
@@ -30,6 +33,9 @@ impl<B: Backend> Session<B> {
     }
     pub fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
+    }
+    pub fn backend(&self) -> &B {
+        &self.backend
     }
     pub fn new(backend: B, id: u64) -> Self {
         Self {
@@ -229,6 +235,11 @@ impl<B: Backend> Session<B> {
                     Ok(op) => op,
                     Err(e) => return self.fail(e),
                 };
+                if self.queue.is_some()
+                    && let Some(r) = self.backend.queue_check(self.db, &op)
+                {
+                    return self.fail(r);
+                }
                 if let Some(q) = &mut self.queue {
                     if q.ops.len() >= 4096 || q.bytes + bytes > 16 << 20 {
                         return self.fail(R::err("ERR transaction too large"));

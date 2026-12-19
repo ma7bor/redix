@@ -52,6 +52,10 @@ pub struct Registry {
     pub configs: BTreeMap<String, String>,
 }
 static ANY_COMMANDS: AtomicBool = AtomicBool::new(false);
+#[inline]
+pub fn commands_registered() -> bool {
+    ANY_COMMANDS.load(Ordering::Acquire)
+}
 pub fn registry() -> &'static Mutex<Registry> {
     static R: OnceLock<Mutex<Registry>> = OnceLock::new();
     R.get_or_init(|| {

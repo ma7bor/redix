@@ -5,7 +5,7 @@
 <h1 align="center">Redix</h1>
 
 <p align="center">
-  <strong>A blazing-fast, Redis-compatible server written in Rust for mission-critical distributed systems. Up to 2.66× the throughput of Redis, with shard-per-core execution, bounded-uncertainty time, and strict durability.</strong>
+  <strong>A blazing-fast, Redis-compatible server written in Rust for mission-critical distributed systems. Up to 4.77× the throughput of Redis in the measured SET workload, with shard-per-core execution, bounded-uncertainty time, and strict durability.</strong>
 </p>
 
 <p align="center">
@@ -40,7 +40,7 @@
 <p align="center"><strong>A Redis-compatible in-memory data server, written in Rust,<br>for workloads where every write and every millisecond counts.</strong></p>
 
 <p align="center">
-  <img src="docs/assets/repo/pillars.svg" alt="Drop-in: your Redis clients and redis-cli work unchanged. Faster: up to 2.66x Redis GET throughput. Safer: no lost writes, no early expiry, fenced locks. One binary: server, replica, cluster node, or Sentinel." width="100%">
+  <img src="docs/assets/repo/pillars.svg" alt="Drop-in: your Redis clients and redis-cli work unchanged. Faster: up to 4.77x Redis SET throughput and up to 2.04x faster 1 MiB reads. Safer: no lost writes, no early expiry, fenced locks. One binary: server, replica, cluster node, or Sentinel." width="100%">
 </p>
 
 <h3 align="center" style="padding: 12px">What only Redix gives you</h3>
@@ -114,15 +114,19 @@ Add Redix next to your current servers, compare it under real traffic, and move 
   <img src="docs/assets/repo/benchmarks-live.svg" alt="Animated benchmark illustration with requests flowing into Redix and throughput bars rising" width="100%">
 </p>
 
-Benchmarks conducted on 17 December 2026 on a 16-core Intel workstation under sustained background load, using `redis-benchmark` with 16 clients, pipeline depth 16, and 64-byte values over loopback TCP, with release builds and Redix at `--shards 16`. Figures are median requests per second.
+Benchmarks conducted on **20 December 2026** under sustained background load on an Intel Core i9-9880H workstation (8 physical cores / 16 threads, 16 GB RAM, macOS 15.7.5) using a validated C pipeline client, 16 clients, pipeline depth 16, and 64-byte values over loopback TCP, with release builds (`lto = "fat"`, `codegen-units = 1`) and Redix at `--shards 16`. Figures are median requests per second across three trials of 2,000,000 timed operations each per server.
 
-| Concurrent pipelined workload | Redis | Redix 1.0.0 |
-|---|---:|---:|
-| GET | 704,172 | 1,875,257 |
-| SET | 543,166 | 1,164,010 |
-| 80/20 mixed | 632,422 | 1,676,650 |
+| Concurrent pipelined workload | Redis 7.4.7 | Redix 1.0.1 | Ratio |
+|---|---:|---:|---:|
+| GET | 665,733 | 2,399,981 | **3.61×** |
+| SET | 493,200 | 2,353,725 | **4.77×** |
+| 80/20 mixed | 595,899 | 2,476,170 | **4.16×** |
 
-The final benchmark run completed 168 trials across 5,505,024 timed operations with zero response validation failures.
+Every benchmark reply was validated by the client with **zero validation failures**. Server user CPU per operation was **0.29 µs GET / 0.33 µs SET** for Redix versus **1.02 µs / 1.53 µs** for Redis. A no-op loopback responder under the same blocking 16-client protocol measured roughly 2.4–2.7M req/s on this host, so the Redix wall-clock ratios here are limited by the local loopback round-trip ceiling rather than server user work.
+
+For large reads, values ≥16 KiB use a zero-copy vectored write path: 1 MiB GET measured **3.38–5.84 GB/s** for Redix versus **2.24–3.08 GB/s** for Redis (**1.46–2.04×**).
+
+Raw benchmark data, host metadata, timestamps, CPU counters, and trial samples: [JSON](docs/benchmarks/2026-12-20.json) · [64-byte CSV](docs/benchmarks/2026-12-20.csv) · [large-read CSV](docs/benchmarks/2026-12-20-large-read.csv). Benchmark client sources: [benchmark_client.c](tools/benchmark_client.c), [bulk_read_client.c](tools/bulk_read_client.c).
 
 Open the [interactive benchmark visualization](docs/assets/repo/concurrency.svg) for neon line-chart views, or read the [full benchmark details](docs/deep-dives/14-benchmarks.md#results).
 

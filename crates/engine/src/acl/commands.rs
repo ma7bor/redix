@@ -92,6 +92,18 @@ pub(crate) const ALL_COMMANDS: &[&str] = &[
     "hincrbyfloat",
     "hrandfield",
     "hscan",
+    "hexpire",
+    "hpexpire",
+    "hexpireat",
+    "hpexpireat",
+    "hexpiretime",
+    "hpexpiretime",
+    "httl",
+    "hpttl",
+    "hpersist",
+    "hsetex",
+    "hgetex",
+    "hgetdel",
     "llen",
     "lpop",
     "rpop",
@@ -176,6 +188,10 @@ pub(crate) const ALL_COMMANDS: &[&str] = &[
     "xgroup",
     "xreadgroup",
     "xack",
+    "xackdel",
+    "xdelex",
+    "xnack",
+    "xcfgset",
     "xpending",
     "xclaim",
     "xautoclaim",
@@ -247,18 +263,18 @@ pub(crate) fn category_commands(cat: &str) -> Option<Vec<&'static str>> {
         ),
         "fast" => concat!(
             "append asking auth bitfield_ro bzpopmax bzpopmin dbsize decr decrby discard echo exists expire expireat expiretime get getbit ",
-            "getdel getex getset hdel hello hexists hexpire hexpireat hexpiretime hget hincrby hincrbyfloat hlen hmget hmset hpersist hpexpire ",
-            "hpexpireat hpexpiretime hpttl hset hsetnx hstrlen httl incr incrby incrbyfloat lastsave llen lolwut lpop lpush lpushx mget move ",
+            "getdel getex getset hdel hello hexists hexpire hexpireat hexpiretime hget hgetdel hgetex hincrby hincrbyfloat hlen hmget hmset ",
+            "hpersist hpexpire hpexpireat hpexpiretime hpttl hset hsetex hsetnx hstrlen httl incr incrby incrbyfloat lastsave llen lolwut lpop lpush lpushx mget move ",
             "multi persist pexpire pexpireat pexpiretime pfadd ping pttl publish quit readonly readwrite renamenx reset role rpop rpush rpushx ",
             "sadd scard select setnx sismember smismember smove spop spublish srem strlen swapdb time touch ttl type unlink unwatch watch xack ",
-            "xadd xautoclaim xclaim xdel xlen xsetid zadd zcard zcount zincrby zlexcount zmscore zpopmax zpopmin zrank zrem zrevrank zscore",
+            "xackdel xadd xautoclaim xcfgset xclaim xdel xdelex xlen xnack xsetid zadd zcard zcount zincrby zlexcount zmscore zpopmax zpopmin zrank zrem zrevrank zscore",
         ),
         "geo" => {
             "geoadd geodist geohash geopos georadius georadius_ro georadiusbymember georadiusbymember_ro geosearch geosearchstore"
         }
         "hash" => concat!(
-            "hdel hexists hexpire hexpireat hexpiretime hget hgetall hincrby hincrbyfloat hkeys hlen hmget hmset hpersist hpexpire hpexpireat ",
-            "hpexpiretime hpttl hrandfield hscan hset hsetnx hstrlen httl hvals",
+            "hdel hexists hexpire hexpireat hexpiretime hget hgetall hgetdel hgetex hincrby hincrbyfloat hkeys hlen hmget hmset hpersist ",
+            "hpexpire hpexpireat hpexpiretime hpttl hrandfield hscan hset hsetex hsetnx hstrlen httl hvals",
         ),
         "hyperloglog" => "pfadd pfcount pfdebug pfmerge pfselftest",
         "keyspace" => concat!(
@@ -303,7 +319,7 @@ pub(crate) fn category_commands(cat: &str) -> Option<Vec<&'static str>> {
             "zremrangebyscore zrevrange zrevrangebylex zrevrangebyscore zrevrank zscan zscore zunion zunionstore",
         ),
         "stream" => {
-            "xack xadd xautoclaim xclaim xdel xgroup xinfo xlen xpending xrange xread xreadgroup xrevrange xsetid xtrim"
+            "xack xackdel xadd xautoclaim xcfgset xclaim xdel xdelex xgroup xinfo xlen xnack xpending xrange xread xreadgroup xrevrange xsetid xtrim"
         }
         "string" => concat!(
             "append decr decrby get getdel getex getrange getset incr incrby incrbyfloat lcs mget mset msetnx psetex set setex setnx setrange ",
@@ -313,10 +329,10 @@ pub(crate) fn category_commands(cat: &str) -> Option<Vec<&'static str>> {
         "write" => concat!(
             "append bitfield bitop blmove blmpop blpop brpop brpoplpush bzmpop bzpopmax bzpopmin copy decr decrby del expire expireat flushall ",
             "flushdb function geoadd georadius georadiusbymember geosearchstore getdel getex getset hdel hexpire hexpireat hincrby hincrbyfloat ",
-            "hmset hpersist hpexpire hpexpireat hset hsetnx incr incrby incrbyfloat linsert lmove lmpop lpop lpush lpushx lrem lset ltrim ",
+            "hgetdel hgetex hmset hpersist hpexpire hpexpireat hset hsetex hsetnx incr incrby incrbyfloat linsert lmove lmpop lpop lpush lpushx lrem lset ltrim ",
             "migrate move mset msetnx persist pexpire pexpireat pfadd pfdebug pfmerge psetex rename renamenx restore restore-asking rpop ",
             "rpoplpush rpush rpushx sadd sdiffstore set setbit setex setnx setrange sinterstore smove sort spop srem sunionstore swapdb unlink ",
-            "xack xadd xautoclaim xclaim xdel xgroup xreadgroup xsetid xtrim zadd zdiffstore zincrby zinterstore zmpop zpopmax zpopmin ",
+            "xack xackdel xadd xautoclaim xcfgset xclaim xdel xdelex xgroup xnack xreadgroup xsetid xtrim zadd zdiffstore zincrby zinterstore zmpop zpopmax zpopmin ",
             "zrangestore zrem zremrangebylex zremrangebyrank zremrangebyscore zunionstore",
         ),
         _ => return None,

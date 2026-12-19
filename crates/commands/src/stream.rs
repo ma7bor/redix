@@ -116,6 +116,10 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
         "XGROUP" => xgroup(a, s, t),
         "XREADGROUP" => xreadgroup(a, s, t),
         "XACK" => xack(a, s, t),
+        "XACKDEL" => xackdel(a, s, t),
+        "XDELEX" => xdelex(a, s, t),
+        "XNACK" => xnack(a, s, t),
+        "XCFGSET" => xcfgset(a, s, t),
         "XPENDING" => xpending(a, s, t),
         "XCLAIM" => xclaim(a, s, t),
         "XAUTOCLAIM" => xautoclaim(a, s, t),
@@ -425,5 +429,7 @@ fn parse_group_id(raw: &[u8], st: &StreamData) -> Result<StreamId, R> {
         parse_strict_id(raw, 0)
     }
 }
+mod ext;
 mod groups;
+use ext::*;
 use groups::*;

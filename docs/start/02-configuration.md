@@ -62,6 +62,7 @@ include /etc/redix/tls.conf
 | `bind` | `127.0.0.1` | Space-separated address list. Redix binds the first address in the list that succeeds. IPv6 addresses are accepted. A leading `-` is accepted and ignored. |
 | `shards` | CPU count, at most 64 | Number of keyspace shards, from 1 to 64. Each shard has its own lock. Can change between restarts without losing data. |
 | `dir` | `.` | Working directory for snapshot, AOF, and cluster files. |
+| `redis-compat-version` | `7.4.7` | Redis compatibility profile selected at startup: `7.4.7`, `8.12.0`, `8.12.1`, or `8.12.2`. Controls command metadata, `INFO redis_version`, and availability of 8.12-only commands; it is independent of RESP2/RESP3. Invalid values stop startup. |
 
 ## Persistence
 
@@ -168,6 +169,12 @@ commit_wait_max_ms × 1000                           ≥  interval_width_us
 
 With the defaults: `500 + 15 × 30000 / 1000 = 950 ≤ 1000`, `2000 ≥ 2 × 1000`, and `4 × 1000 ≥ 2000`. The meaning of each bound is in [Bounded-uncertainty clock](../deep-dives/13-bounded-time.md).
 
+## Memory and eviction
+
+`maxmemory` defaults to `0` (unlimited) and `maxmemory-policy` defaults to `noeviction`. Both are runtime-configurable with `CONFIG SET` and reported by `CONFIG GET` and `INFO memory`. `maxmemory` accepts plain bytes or Redis memory units (`k`, `kb`, `m`, `mb`, `g`, `gb`), and the policies are `noeviction`, `allkeys-lru`, `allkeys-lfu`, `allkeys-random`, `volatile-lru`, `volatile-lfu`, `volatile-random`, and `volatile-ttl`.
+
+`INFO memory` reports the dataset footprint with the same accounting as `MEMORY USAGE`; it is not process RSS. When a limit is exceeded, the eviction policy selects keys before the command runs, reclaiming expired keys first and restricting `volatile-*` policies to keys with a key-level TTL. Evictions commit atomically with the triggering command, including inside `MULTI`/`EXEC` and Lua scripts, and are journaled, written to AOF, and replicated. With `noeviction`, commands that may grow the dataset receive `OOM command not allowed when used memory > 'maxmemory'.`, while reclaiming commands such as `DEL` still run; queueing such a command inside `MULTI` fails before `EXEC` and aborts the transaction.
+
 ## Fixed limits
 
 These values are built in and reported by `CONFIG GET` and `INFO`. Plan capacity around them.
@@ -178,7 +185,6 @@ These values are built in and reported by `CONFIG GET` and `INFO`. Plan capacity
 | Idle timeout | 300 s | A connection that sends nothing for 300 seconds is closed. Long-lived subscribers should `PING` periodically. |
 | Write timeout | 30 s | A client that stops reading its replies for 30 seconds is disconnected. |
 | Input buffer | 64 MiB per connection | A pipeline that buffers more than this is closed. |
-| `maxmemory-policy` | `noeviction` | Redix never evicts keys. Size memory for the full dataset and use TTLs for cache data. |
 | `databases` | 16 | `SELECT 0` to `SELECT 15`. Cluster mode allows only database 0. |
 
 ## Runtime inspection

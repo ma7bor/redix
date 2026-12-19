@@ -154,6 +154,28 @@ fn untrusted_clock_gates_deadline_keys_and_time_claims() {
 }
 
 #[test]
+fn bounded_clock_sweep_updates_memory_accounting() {
+    let clock = TrueTime::new(config(false)).unwrap();
+    let engine = Engine::open_with_clock(2, None, clock.clone()).unwrap();
+    sync(&clock);
+    engine.set_maxmemory(500);
+    engine.set_maxmemory_policy(rr_engine::MemoryPolicy::AllKeysLru);
+    let mut conn = engine.connect(1);
+    let payload = "x".repeat(100);
+    assert_eq!(run(&mut conn, &["SET", "a", &payload]), Reply::Status("OK"));
+    assert_eq!(
+        run(&mut conn, &["SET", "t", &payload, "PX", "50"]),
+        Reply::Status("OK")
+    );
+    assert_eq!(engine.used_memory(), 330);
+    thread::sleep(Duration::from_millis(80));
+    sync(&clock);
+    assert_eq!(run(&mut conn, &["GET", "t"]), Reply::Null);
+    assert_eq!(engine.used_memory(), 165);
+    assert_eq!(text(run(&mut conn, &["GET", "a"])), payload);
+}
+
+#[test]
 fn stream_auto_ids_use_upper_bound_and_clamp_sequence() {
     let clock = TrueTime::new(config(false)).unwrap();
     let engine = Engine::open_with_clock(2, None, clock.clone()).unwrap();

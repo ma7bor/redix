@@ -52,6 +52,7 @@ pub trait ScriptHost {
     fn invoke(&mut self, cmd: Command<'_>) -> Result<Self::Output, Self::Error>;
 }
 mod blocking;
+mod compat;
 mod generic;
 mod geo;
 mod hash;
@@ -62,4 +63,6 @@ mod set;
 mod stream;
 mod strings;
 mod zset;
+pub use blocking::{WaitAofSpec, WaitSpec, parse_wait_args, parse_waitaof_args};
+pub use compat::requires_8_12;
 pub use operation::*;

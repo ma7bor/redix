@@ -57,8 +57,10 @@ redis-cli -p 6380 WAITAOF 1 1 500   # local fsync count, replica fsync count
 
 | Command | Returns | Use it when |
 |---|---|---|
-| `WAIT n timeout` | Replicas that acknowledged the write. | A write must exist on another host before you continue. |
-| `WAITAOF local n timeout` | Local and replica fsync counts. | You need both copies on disk. |
+| `WAIT numreplicas timeout` | Number of replicas whose `REPLCONF ACK` offset covers the write. | A write must exist on another host before you continue. |
+| `WAITAOF numlocal numreplicas timeout` | `[local_fsynced, replica_aof_acked]`: whether the local AOF prefix is durable (0 or 1) and how many replicas sent `FACK` for the write offset. | You need both the local AOF and replica AOF copies on disk. |
+
+`WAIT` and `WAITAOF` block up to their timeout and return the current counts on timeout; timeout `0` waits indefinitely. `numlocal` must be `0` or `1`; `WAITAOF` is rejected on a replica and when `numlocal` is `1` without local AOF enabled.
 
 ## Runtime administration
 

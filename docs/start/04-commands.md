@@ -15,10 +15,12 @@ Redix serves the command families below with compatible behavior. Clients can di
 | Lists | `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LRANGE` `LINDEX` `LSET` `LTRIM` `LREM` `LINSERT` `LPOS` `LMOVE` `RPOPLPUSH` `LMPOP` `BLPOP` `BRPOP` `BLMOVE` `BRPOPLPUSH` `BLMPOP` |
 | Sets | `SADD` `SREM` `SMEMBERS` `SCARD` `SISMEMBER` `SMISMEMBER` `SRANDMEMBER` `SPOP` `SMOVE` `SUNION` `SINTER` `SDIFF` `SINTERCARD` `SUNIONSTORE` `SINTERSTORE` `SDIFFSTORE` `SSCAN` |
 | Hashes | `HSET` `HMSET` `HSETNX` `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HKEYS` `HVALS` `HGETALL` `HSTRLEN` `HINCRBY` `HINCRBYFLOAT` `HRANDFIELD` `HSCAN` |
+| Hash-field expiry | `HEXPIRE` `HPEXPIRE` `HEXPIREAT` `HPEXPIREAT` `HTTL` `HPTTL` `HEXPIRETIME` `HPEXPIRETIME` `HPERSIST` |
 | Sorted sets | `ZADD` `ZREM` `ZSCORE` `ZMSCORE` `ZCARD` `ZCOUNT` `ZLEXCOUNT` `ZRANGE` `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZRANGESTORE` `ZRANK` `ZREVRANK` `ZINCRBY` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER` `ZSCAN` `ZUNION` `ZINTER` `ZDIFF` `ZINTERCARD` `ZUNIONSTORE` `ZINTERSTORE` `ZDIFFSTORE` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZREMRANGEBYLEX` `BZPOPMIN` `BZPOPMAX` `BZMPOP` |
 | HyperLogLog | `PFADD` `PFCOUNT` `PFMERGE` |
 | Geospatial | `GEOADD` `GEOPOS` `GEOHASH` `GEODIST` `GEOSEARCH` `GEORADIUS` `GEORADIUSBYMEMBER` `GEORADIUS_RO` `GEORADIUSBYMEMBER_RO` |
 | Streams | `XADD` `XLEN` `XRANGE` `XREVRANGE` `XREAD` `XDEL` `XTRIM` `XGROUP` `XREADGROUP` `XACK` `XPENDING` `XCLAIM` `XAUTOCLAIM` `XINFO` `XSETID` |
+| Redis 8.12 additions | `HSETEX` `HGETEX` `HGETDEL` `XACKDEL` `XDELEX` `XNACK` `XCFGSET` (available with an 8.12 compatibility profile; see below) |
 | Transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` |
 | Pub/Sub | `PUBLISH` `SUBSCRIBE` `UNSUBSCRIBE` `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBSUB CHANNELS\|NUMSUB\|NUMPAT\|SHARDCHANNELS\|SHARDNUMSUB` |
 | Scripting | `EVAL` `EVALSHA` `SCRIPT LOAD\|EXISTS\|FLUSH\|KILL` `FUNCTION LOAD\|DELETE\|FLUSH\|LIST\|STATS\|DUMP\|RESTORE` `FCALL` `FCALL_RO` |
@@ -28,6 +30,27 @@ Redix serves the command families below with compatible behavior. Clients can di
 | Modules | `MODULE LOAD\|LOADEX\|UNLOAD\|LIST\|HELP` |
 | Sentinel mode | `SENTINEL …` |
 | Redix extensions | `REDIX.CLOCK` `REDIX.LOCK` `TRUETIME` |
+
+## Redis version profiles
+
+Select the compatibility surface explicitly at startup:
+
+```sh
+rr-node --port 6380 --redis-compat-version 8.12.2
+```
+
+or in a configuration file:
+
+```conf
+redis-compat-version 8.12.2
+```
+
+| Profile | Default | Behavior |
+|---|---|---|
+| `7.4.7` | ✅ | Redis 7.4.7 command table and metadata; 8.12-only commands return `ERR unknown command`. |
+| `8.12.0`, `8.12.1`, `8.12.2` | | Enables the Redis 8.12 command surface, including hash-field extensions (`HSETEX`, `HGETEX`, `HGETDEL`) and stream extensions (`XACKDEL`, `XDELEX`, `XNACK`, `XCFGSET`). |
+
+The profile is independent of RESP2/RESP3 and is fixed for the lifetime of the process. `INFO` reports the selected profile as `redis_version:<profile>`, and `COMMAND`, `COMMAND COUNT`, `COMMAND INFO`, `COMMAND LIST`, `COMMAND DOCS`, and `COMMAND GETKEYS` follow the selected profile. Invalid profile names stop startup with an `invalid redis-compat-version` error.
 
 ## Redix extensions
 
@@ -86,6 +109,8 @@ sequenceDiagram
     T-->>C: reply, in request order
 ```
 
+Plain `GET` and unconditional `SET` in the legacy in-memory standalone mode can bypass session/overlay allocation through a borrowed stack frame and engine fast path, while preserving the same lock, ACL, clock, and expiry checks. Every other command, transaction, bounded clock, journal, replication, or restricted-user state takes the full path shown above.
+
 ## Protocol behavior
 
 - RESP2 by default. `HELLO 3` switches the connection to RESP3.
@@ -108,7 +133,7 @@ sequenceDiagram
 
 ## Compatibility testing
 
-A differential harness sends the same mixed command sequence to Redix and Redis 7.4.7 and compares 114 responses one by one. Separate suites cover RDB and AOF cross-loading, replication in both directions, Cluster and Sentinel interoperability, ACL file and rule compatibility, module loading, and bounded-clock behavior. See [Benchmarks](../deep-dives/14-benchmarks.md).
+A differential harness sends the same mixed command sequence to Redix and Redis 7.4.7 and compares 114 responses one by one. Separate suites cover RDB and AOF cross-loading, replication in both directions, Cluster and Sentinel interoperability, ACL file and rule compatibility, module loading, and bounded-clock behavior. The 8.12 profile extensions are covered by profile-gated tests, with the stream extensions differential-tested against Redis 8.12.2. See [Benchmarks](../deep-dives/14-benchmarks.md).
 
 ---
 

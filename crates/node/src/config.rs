@@ -1,5 +1,5 @@
 //! Redis-compatible command line and configuration file parsing.
-use rr_kernel::{LeapHandling, TrueTimeConfig};
+use rr_kernel::{LeapHandling, RedisCompat, TrueTimeConfig};
 use std::{
     collections::BTreeMap,
     fs,
@@ -36,6 +36,7 @@ pub struct Config {
     pub cluster_allow_reads_when_down: bool,
     pub cluster_replica_no_failover: bool,
     pub clock: TrueTimeConfig,
+    pub compat: RedisCompat,
     pub map: BTreeMap<String, Vec<u8>>,
 }
 
@@ -162,6 +163,14 @@ impl Config {
                 .rev()
                 .find(|(k, _)| k == key)
                 .map(|(_, v)| String::from_utf8_lossy(v).to_string())
+        };
+        let compat = match get("redis-compat-version") {
+            Some(value) => RedisCompat::parse(&value).ok_or_else(|| {
+                format!(
+                    "invalid redis-compat-version '{value}' (expected 7.4.7, 8.12.0, 8.12.1 or 8.12.2)"
+                )
+            })?,
+            None => RedisCompat::default(),
         };
         let bool_val = |s: Option<String>, default: bool| match s {
             None => default,
@@ -331,6 +340,12 @@ impl Config {
         let cluster_announce_bus_port = get("cluster-announce-bus-port")
             .and_then(|v| v.parse::<u16>().ok())
             .filter(|p| *p != 0);
+        rr_engine::parse_memory_bytes(get("maxmemory").unwrap_or_else(|| "0".into()).as_bytes())
+            .ok_or_else(|| "invalid maxmemory".to_string())?;
+        rr_engine::MemoryPolicy::parse(
+            &get("maxmemory-policy").unwrap_or_else(|| "noeviction".into()),
+        )
+        .ok_or_else(|| "invalid maxmemory-policy".to_string())?;
         if let Some((_, p)) = &replica_of
             && explicit_journal.is_none()
             && !has_explicit_aof
@@ -368,6 +383,7 @@ impl Config {
             cluster_allow_reads_when_down: bool_val(get("cluster-allow-reads-when-down"), false),
             cluster_replica_no_failover: bool_val(get("cluster-replica-no-failover"), false),
             clock,
+            compat,
             map,
         })
     }

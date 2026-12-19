@@ -31,13 +31,36 @@ pub struct ConsumerGroup {
     pub pending: BTreeMap<StreamId, Pending>,
     pub consumers: BTreeMap<Bytes, ConsumerState>,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn default_idmp_duration() -> u64 {
+    100
+}
+fn default_idmp_max_entries() -> u64 {
+    100
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamData {
     pub entries: BTreeMap<StreamId, Vec<(Bytes, Bytes)>>,
     pub last_id: StreamId,
     pub max_deleted_id: StreamId,
     pub entries_added: u64,
     pub groups: BTreeMap<Bytes, ConsumerGroup>,
+    #[serde(default = "default_idmp_duration")]
+    pub idmp_duration: u64,
+    #[serde(default = "default_idmp_max_entries")]
+    pub idmp_max_entries: u64,
+}
+impl Default for StreamData {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            last_id: StreamId::default(),
+            max_deleted_id: StreamId::default(),
+            entries_added: 0,
+            groups: BTreeMap::new(),
+            idmp_duration: default_idmp_duration(),
+            idmp_max_entries: default_idmp_max_entries(),
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArrayData {
@@ -121,14 +144,20 @@ impl Store {
         });
         Watch(flag, deadline)
     }
-    pub fn sweep(&mut self, t: i64) {
-        while let Some((d, k)) = self.deadlines.first().cloned() {
+    /// Remove expired keys and return the approximate bytes reclaimed.
+    pub fn sweep(&mut self, t: i64) -> u64 {
+        let mut removed = 0u64;
+        while let Some((d, k)) = self.deadlines.pop_first() {
             if d >= t {
+                self.deadlines.insert((d, k));
                 break;
             }
-            self.deadlines.remove(&(d, k.clone()));
-            self.values.bucket_mut(&k).remove(&k);
+            let hash = rr_kernel::key_hash(k.0, &k.1);
+            if let Some(entry) = Arc::make_mut(&mut self.values.table).remove_owned(&k, hash) {
+                removed = removed.saturating_add(entry_bytes(&k.1, &entry) as u64);
+            }
         }
+        removed
     }
     pub fn keys(&self, db: Option<u8>, t: i64) -> Vec<Id> {
         self.values
@@ -145,18 +174,38 @@ impl Store {
             .collect()
     }
     pub fn get(&self, k: &Id, t: i64) -> Option<&Entry> {
-        self.values.pages[page(k)]
-            .get(k)
-            .map(Arc::as_ref)
-            .filter(|x| x.alive(t))
+        let hash = rr_kernel::key_hash(k.0, &k.1);
+        self.lookup_hashed(k.0, &k.1, hash).filter(|x| x.alive(t))
     }
     pub fn raw_get(&self, k: &Id) -> Option<&Entry> {
-        self.values.pages[page(k)].get(k).map(Arc::as_ref)
+        let hash = rr_kernel::key_hash(k.0, &k.1);
+        self.lookup_hashed(k.0, &k.1, hash)
+    }
+    pub fn lookup(&self, db: u8, key: &[u8]) -> Option<&Entry> {
+        let hash = rr_kernel::key_hash(db, key);
+        self.lookup_hashed(db, key, hash)
+    }
+    #[inline]
+    pub fn lookup_hashed(&self, db: u8, key: &[u8], hash: u64) -> Option<&Entry> {
+        self.values
+            .table
+            .get_borrowed(db, key, hash)
+            .map(Arc::as_ref)
+    }
+    pub fn get_hashed(&self, db: u8, key: &[u8], hash: u64, t: i64) -> Option<&Entry> {
+        self.lookup_hashed(db, key, hash).filter(|x| x.alive(t))
+    }
+    #[inline]
+    pub fn shared_hashed(&self, db: u8, key: &[u8], hash: u64) -> Option<Arc<Entry>> {
+        self.values.table.get_borrowed(db, key, hash).cloned()
     }
     pub fn has_deadlines(&self) -> bool {
         self.values
             .iter()
             .any(|(_, e)| e.deadline.is_some() || !e.field_ttls.is_empty())
+    }
+    pub fn needs_sweep(&self) -> bool {
+        !self.deadlines.is_empty()
     }
     pub fn replace(&mut self, k: Id, v: Option<Entry>) {
         if !self.watches.is_empty()
@@ -164,18 +213,20 @@ impl Store {
         {
             a.store(true, Ordering::Release)
         }
-        let page = self.values.bucket_mut(&k);
+        let hash = rr_kernel::key_hash(k.0, &k.1);
+        let page = Arc::make_mut(&mut self.values.table);
         match v {
             Some(x) => {
                 let new_deadline = x.deadline;
-                if let Some(entry) = page.get_mut(&k) {
-                    if let Some(d) = entry.deadline {
+                if let Some(pos) = page.find(k.0, &k.1, hash) {
+                    let slot = page.slot_mut(pos);
+                    if let Some(d) = slot.entry.deadline {
                         self.deadlines.remove(&(d, k.clone()));
                     }
-                    if let Some(e) = Arc::get_mut(entry) {
+                    if let Some(e) = Arc::get_mut(&mut slot.entry) {
                         *e = x;
                     } else {
-                        *entry = Arc::new(x);
+                        slot.entry = Arc::new(x);
                     }
                     if let Some(d) = new_deadline {
                         self.deadlines.insert((d, k));
@@ -184,17 +235,68 @@ impl Store {
                     if let Some(d) = new_deadline {
                         self.deadlines.insert((d, k.clone()));
                     }
-                    page.insert(k, Arc::new(x));
+                    page.insert_new_owned(k, Arc::new(x), hash);
                 }
             }
             None => {
-                if let Some(old) = page.remove(&k)
+                if let Some(old) = page.remove_owned(&k, hash)
                     && let Some(d) = old.deadline
                 {
                     self.deadlines.remove(&(d, k));
                 }
             }
         }
+    }
+    #[inline(never)]
+    pub fn replace_string_hashed(&mut self, db: u8, key: &[u8], value: &[u8], hash: u64) {
+        if !self.watches.is_empty() {
+            let owned = (db, key.to_vec());
+            if let Some(a) = self.watches.remove(&owned).and_then(|w| w.upgrade()) {
+                a.store(true, Ordering::Release);
+            }
+        }
+        let page = Arc::make_mut(&mut self.values.table);
+        if let Some(pos) = page.find(db, key, hash) {
+            let slot = page.slot_mut(pos);
+            let old_deadline = slot.entry.deadline;
+            let old_key_deadline = old_deadline.map(|_| slot.key.clone());
+            if let Some(entry) = Arc::get_mut(&mut slot.entry)
+                && let Data::String(existing) = &mut entry.data
+            {
+                if let (Some(d), Some(k)) = (old_deadline, old_key_deadline) {
+                    self.deadlines.remove(&(d, k));
+                }
+                existing.clear();
+                existing.reserve(value.len());
+                rr_kernel::extend_bytes(existing, value);
+                entry.deadline = None;
+                if !entry.field_ttls.is_empty() {
+                    entry.field_ttls.clear();
+                }
+                if !entry.attrs.is_empty() {
+                    entry.attrs.clear();
+                }
+                return;
+            }
+            if let (Some(d), Some(k)) = (old_deadline, old_key_deadline) {
+                self.deadlines.remove(&(d, k));
+            }
+            let mut data = Vec::with_capacity(value.len());
+            rr_kernel::extend_bytes(&mut data, value);
+            slot.entry = Arc::new(Entry::new(Data::String(data)));
+        } else {
+            let mut data = Vec::with_capacity(value.len());
+            rr_kernel::extend_bytes(&mut data, value);
+            page.insert_new_owned(
+                (db, key.to_vec()),
+                Arc::new(Entry::new(Data::String(data))),
+                hash,
+            );
+        }
+    }
+    pub fn replace_string_fast(&mut self, db: u8, key: &[u8], value: &[u8]) {
+        let hash = rr_kernel::key_hash(db, key);
+        self.replace_string_hashed(db, key, value, hash);
     }
     pub fn prune(&mut self, k: &Id) {
         if self.watches.get(k).is_some_and(|w| w.strong_count() == 0) {
@@ -203,32 +305,203 @@ impl Store {
     }
 }
 
-type Page = HashMap<Id, Arc<Entry>>;
 #[derive(Clone)]
-pub struct Image {
-    pages: Vec<Arc<Page>>,
+struct Slot {
+    hash: u64,
+    key: Id,
+    entry: Arc<Entry>,
 }
-const PAGES: usize = 256;
-fn page(id: &Id) -> usize {
-    (rr_kernel::key_hash(id.0, &id.1) >> 32) as usize % PAGES
+#[derive(Clone)]
+enum Cell {
+    Empty,
+    Deleted,
+    Occupied(Slot),
 }
-impl Default for Image {
-    fn default() -> Self {
-        Self {
-            pages: {
-                let empty = Arc::new(Page::new());
-                vec![empty; PAGES]
-            },
+const PAGE_MIN: usize = 8;
+#[inline(always)]
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if a.len() == 16 {
+        let (a0, a1) = a.split_at(8);
+        let (b0, b1) = b.split_at(8);
+        let a0 = u64::from_ne_bytes(a0.try_into().unwrap());
+        let a1 = u64::from_ne_bytes(a1.try_into().unwrap());
+        let b0 = u64::from_ne_bytes(b0.try_into().unwrap());
+        let b1 = u64::from_ne_bytes(b1.try_into().unwrap());
+        return a0 == b0 && a1 == b1;
+    }
+    let mut ac = a.chunks_exact(8);
+    let mut bc = b.chunks_exact(8);
+    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
+        let x = u64::from_ne_bytes(x.try_into().unwrap());
+        let y = u64::from_ne_bytes(y.try_into().unwrap());
+        if x != y {
+            return false;
         }
     }
+    ac.remainder() == bc.remainder()
+}
+#[derive(Clone, Default)]
+pub(crate) struct Page {
+    cells: Vec<Cell>,
+    len: usize,
+    tombstones: usize,
+}
+impl Page {
+    #[inline]
+    fn find(&self, db: u8, key: &[u8], hash: u64) -> Option<usize> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        let mask = self.cells.len() - 1;
+        let mut i = (hash >> 32) as usize & mask;
+        loop {
+            match &self.cells[i] {
+                Cell::Empty => return None,
+                Cell::Deleted => {}
+                Cell::Occupied(slot)
+                    if slot.hash == hash && slot.key.0 == db && bytes_eq(&slot.key.1, key) =>
+                {
+                    return Some(i);
+                }
+                Cell::Occupied(_) => {}
+            }
+            i = (i + 1) & mask;
+        }
+    }
+    #[inline]
+    fn get_borrowed(&self, db: u8, key: &[u8], hash: u64) -> Option<&Arc<Entry>> {
+        let pos = self.find(db, key, hash)?;
+        match &self.cells[pos] {
+            Cell::Occupied(slot) => Some(&slot.entry),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn slot_mut(&mut self, pos: usize) -> &mut Slot {
+        match &mut self.cells[pos] {
+            Cell::Occupied(slot) => slot,
+            _ => unreachable!(),
+        }
+    }
+    fn grow(&mut self, capacity: usize) {
+        let capacity = capacity.max(PAGE_MIN).next_power_of_two();
+        let old = std::mem::replace(&mut self.cells, vec![Cell::Empty; capacity]);
+        self.len = 0;
+        self.tombstones = 0;
+        for cell in old {
+            if let Cell::Occupied(slot) = cell {
+                self.insert_no_grow(slot);
+            }
+        }
+    }
+    fn insert_no_grow(&mut self, slot: Slot) {
+        let mask = self.cells.len() - 1;
+        let mut i = (slot.hash >> 32) as usize & mask;
+        loop {
+            match &self.cells[i] {
+                Cell::Empty => {
+                    self.cells[i] = Cell::Occupied(slot);
+                    self.len += 1;
+                    return;
+                }
+                Cell::Occupied(_) => i = (i + 1) & mask,
+                Cell::Deleted => {
+                    self.cells[i] = Cell::Occupied(slot);
+                    self.len += 1;
+                    self.tombstones = self.tombstones.saturating_sub(1);
+                    return;
+                }
+            }
+        }
+    }
+    fn ensure_capacity(&mut self) {
+        if self.cells.is_empty() {
+            self.grow(PAGE_MIN);
+            return;
+        }
+        if (self.len + self.tombstones + 1) * 4 >= self.cells.len() * 3 {
+            let target = if self.len * 2 >= self.cells.len() {
+                self.cells.len() * 2
+            } else {
+                self.cells.len()
+            };
+            self.grow(target);
+        }
+    }
+    fn insert_new_owned(&mut self, id: Id, entry: Arc<Entry>, hash: u64) {
+        self.ensure_capacity();
+        self.insert_no_grow(Slot {
+            hash,
+            key: id,
+            entry,
+        });
+    }
+    fn remove_owned(&mut self, id: &Id, hash: u64) -> Option<Arc<Entry>> {
+        let pos = self.find(id.0, &id.1, hash)?;
+        match std::mem::replace(&mut self.cells[pos], Cell::Deleted) {
+            Cell::Occupied(slot) => {
+                self.len -= 1;
+                self.tombstones += 1;
+                Some(slot.entry)
+            }
+            _ => None,
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = (&Id, &Entry)> {
+        self.cells.iter().filter_map(|cell| match cell {
+            Cell::Occupied(slot) => Some((&slot.key, slot.entry.as_ref())),
+            _ => None,
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Image {
+    table: Arc<Page>,
 }
 impl Image {
-    fn bucket_mut(&mut self, id: &Id) -> &mut Page {
-        Arc::make_mut(&mut self.pages[page(id)])
-    }
     pub fn iter(&self) -> impl Iterator<Item = (&Id, &Entry)> {
-        self.pages
-            .iter()
-            .flat_map(|p| p.iter().map(|(id, v)| (id, v.as_ref())))
+        self.table.iter()
     }
+}
+
+/// Approximate allocator footprint of one value. Shared by `MEMORY USAGE`
+/// and `INFO used_memory` so the two figures always agree.
+pub fn data_bytes(d: &Data) -> usize {
+    match d {
+        Data::String(b) => b.len(),
+        Data::List(l) => l.iter().map(|x| x.len() + 16).sum(),
+        Data::Set(s) => s.iter().map(|x| x.len() + 32).sum(),
+        Data::Hash(h) => h.iter().map(|(k, v)| k.len() + v.len() + 48).sum(),
+        Data::Zset(z) => z.keys().map(|k| k.len() + 48).sum(),
+        Data::Stream(st) => {
+            st.entries
+                .values()
+                .map(|fields| {
+                    fields
+                        .iter()
+                        .map(|(a, b)| a.len() + b.len() + 16)
+                        .sum::<usize>()
+                        + 32
+                })
+                .sum::<usize>()
+                + 64
+        }
+        Data::Array(a) => a.elements.len() * 24 + 64,
+        Data::Gcra(_) => 32,
+        Data::Bitmap { payload, .. } => payload.len() + 32,
+        Data::Module { body, .. } => body.len() + 48,
+    }
+}
+
+/// Account key, entry, and expiry metadata for one stored value.
+pub fn entry_bytes(key: &[u8], entry: &Entry) -> usize {
+    data_bytes(&entry.data)
+        + key.len()
+        + 64
+        + entry.field_ttls.keys().map(|f| f.len() + 24).sum::<usize>()
+        + entry.attrs.len() * 24
 }

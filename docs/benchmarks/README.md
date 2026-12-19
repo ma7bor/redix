@@ -1,0 +1,27 @@
+# Redix benchmark data
+
+This directory stores timestamped, machine-readable benchmark runs used in the documentation. Each run records the measurement date, host details, exact protocol, software revisions, raw trial rows, medians, CPU counters, and validation results.
+
+## 2026-12-20
+
+- Run date: **20 December 2026** (`2026-12-20T10:15:28Z`, local `2026-12-20T12:15:28+0200`) under sustained background load
+- Host: Intel Core i9-9880H (8 physical cores / 16 threads), 16 GB RAM, macOS 15.7.5
+- Redis reference: `/usr/local/bin/redis-server` 7.4.7
+- Redix: version 1.0.1, `target/release/rr-node`, built from a clean 1.0.1 tree; release profile with `lto = "fat"` and `codegen-units = 1`; binary SHA-256 `9ca79a35b298ce661f83cc0be589dc48c0fd485834ac678240f8e694b1eb6def` and build-input snapshot SHA-256 `b299aca5532fa618ea4f1ddcaed246c130352be664ae260d88415820aaace734` recorded in the JSON
+- Protocol (64-byte workload): 16 clients, pipeline depth 16, 1,024 keys, 64-byte values, loopback TCP, memory-only, legacy clock, Redix `--shards 16`; 4,096 warmup operations per connection; 3 alternating trials of 2,000,000 timed operations per server and workload; every reply validated
+- Protocol (large-read workload): 1 MiB GET on a preloaded key, 400 timed requests per trial, 3 alternating trials per `(clients, pipeline)` pair, sparse first/last byte validation
+- Validation: zero reply errors across all saved trials
+
+### Files
+
+| File | Contents |
+|---|---|
+| `2026-12-20.json` | Complete run: metadata, timestamps, host/software versions, hashes, protocol, medians, raw 64-byte and large-read trial rows |
+| `2026-12-20.csv` | Raw 64-byte trials with date columns, throughput, server user/sys CPU, instructions, cycles, and client CPU |
+| `2026-12-20-large-read.csv` | Raw 1 MiB GET trials with date columns, requests/s, and payload GB/s |
+
+The benchmark client sources live in `tools/benchmark_client.c` and `tools/bulk_read_client.c`; both are validated C clients compiled with `cc -O3 -pthread`.
+
+### Interpretation note
+
+This run was conducted under sustained background load. On this host, a no-op loopback TCP responder measured roughly 2.4–2.7M req/s under the same blocking 16-client/pipeline-16 protocol. The Redix wall-clock ratios in this run are therefore limited by the local loopback round-trip/scheduling ceiling rather than server user-space work; the saved JSON records per-operation server user and system CPU so the lower Redix user-space cost (0.29 µs GET / 0.33 µs SET versus Redis 1.02 µs / 1.53 µs) can be checked directly.

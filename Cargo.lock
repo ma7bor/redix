@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "rr-commands"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "rr-kernel",
  "rr-keyspace",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "rr-engine"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "rr-commands",
  "rr-kernel",
@@ -288,11 +288,11 @@ dependencies = [
 
 [[package]]
 name = "rr-kernel"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "rr-keyspace"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "rr-kernel",
  "serde",
@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "rr-modules"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "rr-commands",
  "rr-engine",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "rr-node"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "rr-commands",
  "rr-engine",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "rr-persistence"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bincode",
  "crc32fast",
@@ -342,14 +342,14 @@ dependencies = [
 
 [[package]]
 name = "rr-rdb"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "rr-keyspace",
 ]
 
 [[package]]
 name = "rr-replication"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "rr-kernel",
  "rr-resp",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "rr-resp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "rr-kernel",
  "rr-sessions",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "rr-scripting"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "mlua",
  "rr-commands",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "rr-sessions"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "rr-commands",
  "rr-kernel",
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "rr-sharding"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "core_affinity",
  "rr-kernel",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "rr-transactions"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "rr-commands",
  "rr-kernel",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "rr-transport"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "rr-kernel",
  "rr-resp",

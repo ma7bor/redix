@@ -100,7 +100,8 @@ AOF writes go through the same writer and sync as the journal, so they are durab
 | Database switch | `SELECT` |
 | Delete | `DEL` |
 | String, hash, list, set, sorted set | `SET`, `HSET`, `RPUSH`, `SADD`, `ZADD`, `APPEND` |
-| Any deadline | `PEXPIREAT <absolute ms>` |
+| Hash with field TTLs | `RESTORE` with an RDB payload carrying the field deadlines |
+| Any key deadline | `PEXPIREAT <absolute ms>` |
 | Stream entries and groups | `XADD <concrete id>`, `XGROUP`, `XSETID`, `XCLAIM` |
 | Complex typed values | `RESTORE` with an RDB payload |
 

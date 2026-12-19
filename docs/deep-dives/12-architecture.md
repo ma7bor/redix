@@ -52,11 +52,17 @@ flowchart LR
 ```
 
 - The keyspace is split into `--shards` stores, 1 to 64. Each key has one owner shard, chosen by hash.
-- Each shard is behind its own reader-writer lock. Read-only commands take a shared lock, so reads of one shard run in parallel. Writes take that shard's exclusive lock. Commands on different shards never wait for each other.
+- Each shard is behind its own reader-writer lock and owns one open-addressed table in an `Arc`. Writes use `Arc::make_mut`, so snapshots stay isolated without copying the live table. Read-only commands take a shared lock, so reads of one shard run in parallel; writes take that shard's exclusive lock. Commands on different shards never wait for each other.
 - A multi-key transaction locks every shard it touches in ascending shard order. A fixed order means two transactions can never hold locks the other needs, so there are no deadlocks and no global lock.
 - Every connection runs on its own thread and executes commands directly against the shards. Reads never leave that thread. Durable writes make one hand-off, to the journal writer, which groups concurrent writes into one sync.
 
 Because each entry stores absolute deadlines and concrete IDs, the shard count is not baked into the data. A journal written with 4 shards loads into 16.
+
+### Hot-path fast path and zero-copy replies
+
+- TCP reads parse complete small bulk arrays (`GET`, `SET`, and control commands with up to three arguments) into a borrowed 64-byte `SmallFrame` on the stack. No argument vectors are allocated. Fragmented, inline, malformed, or larger frames fall back to the full owned parser and preserve exact protocol errors.
+- For the legacy in-memory standalone configuration with the default unrestricted user, plain `GET` and unconditional `SET` can enter a direct engine path. It still checks ACL generation, authentication, protocol/multi state, module registration, replica/journal/feed status, clock mode, and expiry before taking the shard lock; every other state uses the full overlay/transaction path.
+- Large `GET` replies (values ≥16 KiB) keep an immutable `Arc<Entry>` and emit the RESP header, stored payload, and terminator with `write_vectored` (`writev`). The payload is never copied into a reply buffer; a concurrent write replaces the entry through `Arc::make_mut`, so the in-flight reply reads the old snapshot safely.
 
 ## Crate map
 
@@ -83,7 +89,7 @@ flowchart BT
 
 | Crate | Owns |
 |---|---|
-| `rr-kernel` | Typed identifiers, owner coordinates, reply values, the bounded clock state machine, monotonic epoch time. Depends on nothing. |
+| `rr-kernel` | Typed identifiers, owner coordinates, reply values, the bounded clock state machine, monotonic epoch time, bounded wait helpers. Depends on nothing. |
 | `rr-keyspace` | Strings, lists, hashes, sets, sorted sets, Streams with consumer groups, hash-field TTLs, absolute deadlines. |
 | `rr-rdb` | Redis-compatible RDB and `DUMP`/`RESTORE` encoding and decoding. |
 | `rr-commands` | Command parsing and semantics over a dataset interface. |

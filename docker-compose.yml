@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: redix:1.0.0
+    image: redix:1.0.1
     container_name: redix
     ports:
       - "6380:6380"

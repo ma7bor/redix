@@ -1,5 +1,6 @@
-use rr_kernel::{Args, OK, Reply, TimeBounds, integer};
+use rr_kernel::{Args, OK, RedisCompat, Reply, TimeBounds, integer};
 use rr_keyspace::{Bytes, Data, Entry};
+mod flags;
 mod keys;
 pub trait Dataset {
     fn time_bounds(&self) -> Option<TimeBounds> {
@@ -20,6 +21,30 @@ pub trait Dataset {
     fn set_db(&mut self, db: u8);
     fn publish(&mut self, _channel: &[u8], _message: &[u8]) -> i64 {
         0
+    }
+    fn replica_mode(&self) -> bool {
+        false
+    }
+    fn aof_enabled(&self) -> bool {
+        false
+    }
+    fn wait_offset(&self) -> u64 {
+        0
+    }
+    fn aof_offset(&self) -> u64 {
+        0
+    }
+    fn replica_acks_at(&self, _offset: u64) -> usize {
+        0
+    }
+    fn aof_replica_acks_at(&self, _offset: u64) -> usize {
+        0
+    }
+    fn local_aof_synced_at(&self, _offset: u64) -> bool {
+        false
+    }
+    fn compat_version(&self) -> RedisCompat {
+        RedisCompat::V7_4_7
     }
     fn get(&mut self, k: &[u8]) -> Option<Entry> {
         let db = self.db();
@@ -198,6 +223,25 @@ pub(crate) fn scan_page<T>(items: Vec<T>, cursor: usize, count: usize) -> (Bytes
 fn list(v: Vec<&[u8]>) -> Option<Vec<&[u8]>> {
     Some(v)
 }
+pub fn unknown_command(name: &str, args: &Args) -> Reply {
+    let mut suffix = String::new();
+    for arg in args {
+        if suffix.len() >= 128 {
+            break;
+        }
+        let room = 128 - suffix.len();
+        let text = String::from_utf8_lossy(arg);
+        let clipped: String = text.chars().take(room).collect();
+        suffix.push('\'');
+        suffix.push_str(&clipped.replace(['\r', '\n'], " "));
+        suffix.push_str("' ");
+    }
+    Reply::Error(format!(
+        "ERR unknown command '{}', with args beginning with: {}",
+        name.replace(['\r', '\n'], " "),
+        suffix
+    ))
+}
 pub struct Op {
     pub name: String,
     pub args: Args,
@@ -240,7 +284,14 @@ impl Op {
             "GETRANGE" | "SUBSTR" | "SETEX" | "PSETEX" | "SETBIT" | "SETRANGE" | "HINCRBY"
             | "HINCRBYFLOAT" | "HSETNX" | "LRANGE" | "LTRIM" | "LSET" | "LREM" | "SMOVE"
             | "ZCOUNT" | "ZLEXCOUNT" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE"
-            | "ZREMRANGEBYLEX" | "ZINCRBY" | "XACK" => n == 3,
+            | "ZREMRANGEBYLEX" | "ZINCRBY" => n == 3,
+            "XACK" => n >= 3,
+            "WAIT" => n == 2,
+            "WAITAOF" => n == 3,
+            "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" => n >= 5,
+            "HTTL" | "HPTTL" | "HEXPIRETIME" | "HPEXPIRETIME" | "HPERSIST" => n >= 4,
+            "HSETEX" | "HGETEX" | "HGETDEL" => n >= 1,
+            "XACKDEL" | "XDELEX" | "XNACK" | "XCFGSET" => n >= 1,
             "BITCOUNT" => matches!(n, 1 | 3 | 4),
             "BITPOS" => (2..=5).contains(&n),
             "BITOP" => n >= 3,
@@ -291,12 +342,7 @@ impl Op {
             "XSETID" => n >= 2,
             "EVAL" | "EVALSHA" => n >= 2,
             "FCALL" | "FCALL_RO" => n >= 2,
-            _ => {
-                return Err(Reply::Error(format!(
-                    "ERR unknown command '{}'",
-                    name.chars().take(64).collect::<String>()
-                )));
-            }
+            _ => return Err(unknown_command(&name, &a)),
         };
         if !valid {
             return Err(Reply::Error(format!(
@@ -331,7 +377,9 @@ impl Op {
         }
         if matches!(
             name,
-            "BLPOP"
+            "WAIT"
+                | "WAITAOF"
+                | "BLPOP"
                 | "BRPOP"
                 | "BLMOVE"
                 | "BRPOPLPUSH"
@@ -399,6 +447,18 @@ impl Op {
                 | "HINCRBYFLOAT"
                 | "HRANDFIELD"
                 | "HSCAN"
+                | "HEXPIRE"
+                | "HPEXPIRE"
+                | "HEXPIREAT"
+                | "HPEXPIREAT"
+                | "HTTL"
+                | "HPTTL"
+                | "HEXPIRETIME"
+                | "HPEXPIRETIME"
+                | "HPERSIST"
+                | "HSETEX"
+                | "HGETEX"
+                | "HGETDEL"
         ) {
             return super::hash::run(name, a, s, t);
         }
@@ -494,6 +554,10 @@ impl Op {
                 | "XGROUP"
                 | "XREADGROUP"
                 | "XACK"
+                | "XACKDEL"
+                | "XDELEX"
+                | "XNACK"
+                | "XCFGSET"
                 | "XPENDING"
                 | "XCLAIM"
                 | "XAUTOCLAIM"
@@ -641,6 +705,8 @@ impl Op {
                 | "TIME"
                 | "SELECT"
                 | "UNWATCH"
+                | "WAIT"
+                | "WAITAOF"
                 | "EXISTS"
                 | "TOUCH"
                 | "TYPE"
@@ -675,6 +741,10 @@ impl Op {
                 | "HGET"
                 | "HRANDFIELD"
                 | "HSCAN"
+                | "HTTL"
+                | "HPTTL"
+                | "HEXPIRETIME"
+                | "HPEXPIRETIME"
                 | "SMEMBERS"
                 | "SCARD"
                 | "SISMEMBER"

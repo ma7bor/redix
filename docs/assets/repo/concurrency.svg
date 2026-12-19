@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" role="img" aria-labelledby="title desc">
   <title id="title">Redix concurrent pipelined throughput benchmark</title>
-  <desc id="desc">Interactive neon line chart comparing Redis 7.4.7 and Redix 1.0.0 concurrent pipelined throughput for GET, SET, and 80/20 mixed workloads at 16 clients and pipeline depth 16.</desc>
+  <desc id="desc">Interactive neon line chart comparing Redis 7.4.7 and Redix 1.0.1 concurrent pipelined throughput for GET, SET, and 80/20 mixed workloads at 16 clients and pipeline depth 16, measured 20 December 2026 under sustained background load.</desc>
   <defs>
     <radialGradient id="bg" cx="50%" cy="20%" r="85%">
       <stop offset="0%" stop-color="#101a36"/>
@@ -62,7 +62,7 @@
       <text x="0" y="38" fill="#00f5ff" class="mono" font-size="40" font-weight="700" letter-spacing="8">REDIX</text>
       <text x="218" y="38" fill="#9dff00" class="mono" font-size="15" letter-spacing="4">CONCURRENT PIPELINED THROUGHPUT</text>
     </g>
-    <text x="0" y="62" fill="#7fa4d9" class="mono" font-size="11" letter-spacing="2">REDIS 7.4.7 vs REDIX 1.0.0 / 16 CLIENTS / PIPELINE 16 / LOOPBACK TCP / MEMORY ONLY</text>
+    <text x="0" y="62" fill="#7fa4d9" class="mono" font-size="11" letter-spacing="2">REDIS 7.4.7 vs REDIX 1.0.1 / 16 CLIENTS / PIPELINE 16 / LOOPBACK TCP / MEMORY ONLY / 20 DEC 2026</text>
     <g transform="translate(842 12)">
       <circle cx="384" cy="8" r="5" fill="#9dff00" class="spark"/>
       <text x="398" y="12" fill="#9dff00" class="mono" font-size="11" letter-spacing="2">FEATURED BENCHMARK</text>
@@ -103,7 +103,7 @@
 
     <g transform="translate(24 408)">
       <line x1="0" y1="0" x2="110" y2="0" stroke="#9dff00" stroke-width="4" stroke-linecap="round"/>
-      <text x="122" y="4" fill="#cfe8ff" class="mono" font-size="10" letter-spacing="1">REDIX 1.0.0</text>
+      <text x="122" y="4" fill="#cfe8ff" class="mono" font-size="10" letter-spacing="1">REDIX 1.0.1</text>
       <line x1="240" y1="0" x2="350" y2="0" stroke="#00f5ff" stroke-width="4" stroke-linecap="round" opacity="0.9"/>
       <text x="362" y="4" fill="#cfe8ff" class="mono" font-size="10" letter-spacing="1">REDIS 7.4.7</text>
       <text x="706" y="4" text-anchor="end" fill="#55729e" class="mono" font-size="9">MEDIAN REQUESTS PER SECOND</text>
@@ -114,14 +114,14 @@
     <rect width="346" height="426" rx="18" fill="#091021" stroke="#1d315a"/>
     <text x="24" y="32" fill="#cfe8ff" class="mono" font-size="13" letter-spacing="3">SELECTED WORKLOAD</text>
     <text id="viewLabel" x="24" y="59" fill="#9dff00" class="mono" font-size="11" letter-spacing="2">GET · OPS/SEC</text>
-    <text id="peakValue" x="24" y="128" fill="#9dff00" class="mono" font-size="48" font-weight="700" filter="url(#glow)">1,875,257</text>
+    <text id="peakValue" x="24" y="128" fill="#9dff00" class="mono" font-size="48" font-weight="700" filter="url(#glow)">2,399,981</text>
     <text x="24" y="152" fill="#6f8bb8" class="mono" font-size="10" letter-spacing="2">REDIX MEASURED THROUGHPUT</text>
 
     <g transform="translate(24 174)">
       <rect width="298" height="74" rx="12" fill="#070e1d" stroke="#1d315a"/>
       <text x="16" y="25" fill="#00f5ff" class="mono" font-size="10" letter-spacing="2">REDIS 7.4.7 BASELINE</text>
-      <text id="redisPeak" x="282" y="25" text-anchor="end" fill="#dffbff" class="mono" font-size="15" font-weight="700">704,172</text>
-      <text id="leadValue" x="16" y="56" fill="#ff2bd6" class="mono" font-size="14" font-weight="700">2.66× THROUGHPUT</text>
+      <text id="redisPeak" x="282" y="25" text-anchor="end" fill="#dffbff" class="mono" font-size="15" font-weight="700">665,733</text>
+      <text id="leadValue" x="16" y="56" fill="#ff2bd6" class="mono" font-size="14" font-weight="700">3.61× THROUGHPUT</text>
       <text x="282" y="56" text-anchor="end" fill="#55729e" class="mono" font-size="9">REDIX / REDIS</text>
     </g>
 
@@ -130,8 +130,8 @@
       <text x="16" y="24" fill="#9dff00" class="mono" font-size="10" letter-spacing="2">BENCHMARK CONDITIONS</text>
       <text x="16" y="48" fill="#cfe8ff" class="mono" font-size="10">16 clients · pipeline depth 16</text>
       <text x="16" y="66" fill="#cfe8ff" class="mono" font-size="10">64-byte values · loopback TCP</text>
-      <text x="16" y="84" fill="#cfe8ff" class="mono" font-size="10">Memory-only · shared 16-core host</text>
-      <text x="16" y="102" fill="#6f8bb8" class="mono" font-size="10">Median requests per second</text>
+      <text x="16" y="84" fill="#cfe8ff" class="mono" font-size="10">Memory-only · i9-9880H 8c/16t host</text>
+      <text x="16" y="102" fill="#6f8bb8" class="mono" font-size="10">20 Dec 2026 · under sustained background load</text>
     </g>
   </g>
 
@@ -148,23 +148,23 @@
     <g tabindex="0">
       <rect x="284" y="54" width="246" height="106" rx="12" fill="#070e1d" stroke="#00f5ff"/>
       <text x="302" y="80" fill="#00f5ff" class="mono" font-size="13" font-weight="700">02 / MEASURED OUTCOME</text>
-      <text x="302" y="104" fill="#cfe8ff" class="mono" font-size="10">Redix reached 1,875,257 ops/s</text>
-      <text x="302" y="122" fill="#cfe8ff" class="mono" font-size="10">on GET, 1,164,010 ops/s on SET,</text>
-      <text x="302" y="140" fill="#cfe8ff" class="mono" font-size="10">and 1,676,650 ops/s on 80/20 mixed.</text>
+      <text x="302" y="104" fill="#cfe8ff" class="mono" font-size="10">Redix reached 2,399,981 ops/s</text>
+      <text x="302" y="122" fill="#cfe8ff" class="mono" font-size="10">on GET, 2,353,725 ops/s on SET,</text>
+      <text x="302" y="140" fill="#cfe8ff" class="mono" font-size="10">and 2,476,170 ops/s on 80/20 mixed.</text>
     </g>
     <g tabindex="0">
       <rect x="544" y="54" width="246" height="106" rx="12" fill="#070e1d" stroke="#ff2bd6"/>
       <text x="562" y="80" fill="#ff2bd6" class="mono" font-size="13" font-weight="700">03 / VERIFICATION</text>
-      <text x="562" y="104" fill="#cfe8ff" class="mono" font-size="10">168 final benchmark trials across</text>
-      <text x="562" y="122" fill="#cfe8ff" class="mono" font-size="10">5,505,024 timed operations with</text>
+      <text x="562" y="104" fill="#cfe8ff" class="mono" font-size="10">18 timed 64B trials across</text>
+      <text x="562" y="122" fill="#cfe8ff" class="mono" font-size="10">36,000,000 timed operations with</text>
       <text x="562" y="140" fill="#6f8bb8" class="mono" font-size="10">zero response validation failures.</text>
     </g>
     <g tabindex="0">
       <rect x="804" y="54" width="272" height="106" rx="12" fill="#070e1d" stroke="#00f5ff"/>
       <text x="822" y="80" fill="#00f5ff" class="mono" font-size="13" font-weight="700">04 / REPORTING BASIS</text>
       <text x="822" y="104" fill="#cfe8ff" class="mono" font-size="10">Median requests per second across</text>
-      <text x="822" y="122" fill="#cfe8ff" class="mono" font-size="10">168 trials and 5,505,024 timed</text>
-      <text x="822" y="140" fill="#6f8bb8" class="mono" font-size="10">operations on a 16-core local host.</text>
+      <text x="822" y="122" fill="#cfe8ff" class="mono" font-size="10">3 trials per workload; raw data</text>
+      <text x="822" y="140" fill="#6f8bb8" class="mono" font-size="10">saved in docs/benchmarks/.</text>
     </g>
   </g>
 
@@ -173,26 +173,26 @@
       var views = {
         get: {
           label: 'GET · OPS/SEC',
-          redis: 704172,
-          redix: 1875257,
-          ratio: '2.66× THROUGHPUT'
+          redis: 665733,
+          redix: 2399981,
+          ratio: '3.61× THROUGHPUT'
         },
         set: {
           label: 'SET · OPS/SEC',
-          redis: 543166,
-          redix: 1164010,
-          ratio: '2.14× THROUGHPUT'
+          redis: 493200,
+          redix: 2353725,
+          ratio: '4.77× THROUGHPUT'
         },
         mixed: {
           label: '80/20 MIXED · OPS/SEC',
-          redis: 632422,
-          redix: 1676650,
-          ratio: '2.65× THROUGHPUT'
+          redis: 595899,
+          redix: 2476170,
+          ratio: '4.16× THROUGHPUT'
         }
       };
       var order = ['get', 'set', 'mixed'];
       var xLabels = ['GET', 'SET', '80/20 MIXED'];
-      var max = 2000000;
+      var max = 2476170;
       var bottom = 236;
       var ns = 'http://www.w3.org/2000/svg';
       function el(tag, attrs, text) {

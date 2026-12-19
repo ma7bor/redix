@@ -29,17 +29,14 @@ impl Engine {
             engine.restore(&fs::read(p)?)?;
         }
         if let Some(p) = aof_path {
-            engine
-                .loading
-                .store(true, std::sync::atomic::Ordering::Release);
+            engine.set_loading(true);
             let loaded = Self::load_aof(&mut engine, p);
-            engine
-                .loading
-                .store(false, std::sync::atomic::Ordering::Release);
+            engine.set_loading(false);
             let log = loaded?;
             let state = Arc::get_mut(&mut engine).expect("unpublished engine");
             state.journal = log;
             state.aof = true;
+            engine.refresh_fast_blocked();
         }
         Ok(engine)
     }
@@ -127,10 +124,14 @@ impl Engine {
             .map(Op::parse)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| io::Error::other("invalid effect"))?;
-        let previous = self.loading.swap(true, std::sync::atomic::Ordering::AcqRel);
+        let previous = self.loading.load(std::sync::atomic::Ordering::Acquire);
+        if !previous {
+            self.set_loading(true);
+        }
         let result = self.connect(0).execute(0, ops, true);
-        self.loading
-            .store(previous, std::sync::atomic::Ordering::Release);
+        if !previous {
+            self.set_loading(false);
+        }
         match result {
             Reply::Array(replies) => {
                 if let Some(e) = replies.iter().find_map(|r| match r {
@@ -176,6 +177,9 @@ impl Engine {
         for (guard, state) in guards.iter_mut().zip(stores) {
             **guard = state;
         }
+        drop(guards);
+        self.recompute_used();
+        self.clear_access();
         Ok(())
     }
     fn cut(&self, subscribe: bool) -> (Snapshot, Option<(Subscription, String, u64)>) {
@@ -183,7 +187,10 @@ impl Engine {
         let guards: Vec<_> = self.shards.iter().map(|s| s.read().unwrap()).collect();
         let images = guards.iter().map(|guard| guard.image()).collect();
         drop(guards);
-        let sub = subscribe.then(|| self.feed.subscribe_full());
+        let sub = subscribe.then(|| {
+            self.mark_feed_active();
+            self.feed.subscribe_full()
+        });
         (
             Snapshot {
                 at,
@@ -203,6 +210,7 @@ impl Engine {
         sub.stream_full(socket, &replid, offset, &image.encode())
     }
     pub fn psync(&self, socket: TcpStream, replid: &[u8], offset: i64) -> io::Result<()> {
+        self.mark_feed_active();
         if offset >= 0
             && let Ok(id) = std::str::from_utf8(replid)
             && let Some((sub, missed)) = self.feed.subscribe_from(id, offset as u64)
@@ -210,10 +218,6 @@ impl Engine {
             return sub.stream_partial(socket, &missed);
         }
         self.synchronize(socket)
-    }
-    pub fn wait(&self, numreplicas: usize, timeout_ms: u64) -> usize {
-        self.feed
-            .wait(numreplicas, std::time::Duration::from_millis(timeout_ms))
     }
     pub fn follow(self: &Arc<Self>, port: u16) -> io::Result<()> {
         self.follow_addr("127.0.0.1", port)

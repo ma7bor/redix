@@ -4,15 +4,46 @@
 
 ## Results
 
-Benchmarks conducted on 17 December 2026 on a 16-core Intel workstation under sustained background load, using `redis-benchmark 7.4.7` with 16 clients, pipeline depth 16, and 64-byte values over loopback TCP, with release builds and Redix at `--shards 16`. Figures are median requests per second.
+Benchmarks conducted on **20 December 2026** under sustained background load on an Intel Core i9-9880H workstation (8 physical cores / 16 threads, 16 GB RAM, macOS 15.7.5, `rustc 1.97.1`), using a validated C pipeline client against Redis 7.4.7 and Redix 1.0.1. Builds used the release profile (`lto = "fat"`, `codegen-units = 1`); Redix ran with `--shards 16`, legacy clock, memory-only storage, and no journal/AOF/RDB. Each workload used 16 clients, pipeline depth 16, 64-byte values, 1,024 preloaded keys, 4,096 warmup operations per connection, and three alternating trials of 2,000,000 timed operations per server. Figures are medians; every reply was validated and all runs reported zero errors.
 
-| Operation | Clients | Pipeline | Redis 7.4.7 requests/s | Redix 1.0.0 requests/s | Redix ratio |
+| Operation | Clients | Pipeline | Redis 7.4.7 requests/s | Redix 1.0.1 requests/s | Redix ratio |
 |---|---:|---:|---:|---:|---:|
-| GET | 16 | 16 | 704,172 | 1,875,257 | 2.66× |
-| SET | 16 | 16 | 543,166 | 1,164,010 | 2.14× |
-| 80/20 mixed | 16 | 16 | 632,422 | 1,676,650 | 2.65× |
+| GET | 16 | 16 | 665,733 | 2,399,981 | 3.61× |
+| SET | 16 | 16 | 493,200 | 2,353,725 | 4.77× |
+| 80/20 mixed | 16 | 16 | 595,899 | 2,476,170 | 4.16× |
 
-The final benchmark run completed 168 trials across 5,505,024 timed operations with zero response validation failures. Workspace tests passed 41 checks, Redis differential checks matched 114 responses, and 196,876 integer compatibility checks passed.
+### Server CPU per operation
+
+| Operation | Redis user µs/op | Redis sys µs/op | Redix user µs/op | Redix sys µs/op |
+|---|---:|---:|---:|---:|
+| GET | 1.02 | 0.47 | 0.29 | 0.78 |
+| SET | 1.53 | 0.49 | 0.33 | 0.81 |
+| 80/20 mixed | 1.18 | 0.49 | 0.30 | 0.75 |
+
+Redix performs **3.5–4.7× less server user-space work per operation**. On this macOS host a minimal no-op loopback TCP responder under the same blocking 16-client/pipeline-16 protocol measured roughly 2.4–2.7M req/s, so the wall-clock ratios above are capped by the local loopback round-trip and scheduling floor rather than by Redix user code. On a faster client/host the lower server CPU per operation leaves headroom for larger wall-clock ratios.
+
+### Large-value reads
+
+Values at or above 16 KiB now use a zero-copy response path: the immutable `Arc<Entry>` is retained while the command lock is released, and a vectored write (`write_vectored` / `writev`) drains the header, stored payload, and trailer directly from existing memory without copying the payload through a reply buffer. Snapshot isolation is preserved because mutations replace the entry through `Arc::make_mut`.
+
+Measured with a validated 1 MiB GET client (400 timed requests per trial, three alternating trials):
+
+| Clients | Pipeline | Redis GB/s | Redix GB/s | Redix ratio |
+|---:|---:|---:|---:|---:|
+| 1 | 1 | 3.08 | 5.04 | 1.64× |
+| 4 | 1 | 2.87 | 5.84 | 2.04× |
+| 4 | 4 | 2.24 | 3.86 | 1.72× |
+| 16 | 1 | 2.32 | 3.38 | 1.46× |
+
+### Saved benchmark data
+
+- [Benchmark data directory](../benchmarks/README.md) — method, protocol, and file guide.
+- [2026-12-20.json](../benchmarks/2026-12-20.json) — date/time in UTC and local offset, hostname, CPU/OS/Rust versions, git commit, binary and client SHA-256 hashes, exact protocol, raw trial rows, medians, CPU counters, and large-read results.
+- [2026-12-20.csv](../benchmarks/2026-12-20.csv) — raw 64-byte trial rows with date columns, server user/sys CPU, instructions and cycles per operation.
+- [2026-12-20-large-read.csv](../benchmarks/2026-12-20-large-read.csv) — raw 1 MiB read trials.
+- [benchmark_client.c](../../tools/benchmark_client.c) and [bulk_read_client.c](../../tools/bulk_read_client.c) — validated C clients used for the saved run.
+
+The saved run contains **18 timed 64-byte trials** (3 workloads × 2 servers × 3 trials × 2,000,000 operations = **36,000,000 timed operations**) plus **24 large-read trials**, with zero response validation failures. `sh tools/verify.sh` passes (boundaries, formatting, clippy `-D warnings`, workspace tests, debug build, live checks); `tools/live.py` matches all 114 differential Redis responses; `tools/recovery.py` passes RDB/AOF/replication checks.
 
 The featured interactive benchmark visualization is at [assets/repo/concurrency.svg](../assets/repo/concurrency.svg).
 

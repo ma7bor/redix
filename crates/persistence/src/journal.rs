@@ -1,19 +1,44 @@
+use crate::Prefix;
+use rr_kernel::{LogSequence, wait_until};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs::OpenOptions,
     io::{self, Read, Seek, Write},
     path::Path,
-    sync::mpsc::{Receiver, SyncSender, sync_channel},
+    sync::{
+        Arc, Condvar, Mutex,
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
     thread,
+    time::Duration,
 };
-type Record = (Vec<u8>, SyncSender<()>);
-pub struct Journal(SyncSender<Record>);
+type Record = (Arc<[u8]>, u64, SyncSender<()>);
+struct Progress {
+    prefix: Prefix,
+    failed: bool,
+}
+struct Shared {
+    progress: Mutex<Progress>,
+    cv: Condvar,
+}
+pub struct Submission {
+    pub ack: Receiver<()>,
+    pub sequence: u64,
+}
+pub struct Journal {
+    tx: SyncSender<Record>,
+    shared: Arc<Shared>,
+    next: Mutex<u64>,
+}
 const LIMIT: usize = 256 << 20;
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         "invalid or incomplete journal record",
     )
+}
+fn durable(prefix: &Prefix, target: u64) -> bool {
+    target == 0 || prefix.durable(LogSequence(target))
 }
 impl Journal {
     pub fn open<T: DeserializeOwned>(path: &Path, mut replay: impl FnMut(T)) -> io::Result<Self> {
@@ -50,7 +75,7 @@ impl Journal {
             }
             replay(bincode::deserialize(&data).map_err(|_| invalid())?);
         }
-        Self::writer(file, false)
+        Self::writer(file, false, |f| f.sync_data())
     }
     pub fn open_aof(
         path: &Path,
@@ -61,8 +86,24 @@ impl Journal {
     pub fn open_aof_from(
         path: &Path,
         start: u64,
-        mut apply: impl FnMut(Vec<rr_kernel::Args>) -> io::Result<()>,
+        apply: impl FnMut(Vec<rr_kernel::Args>) -> io::Result<()>,
     ) -> io::Result<Self> {
+        let file = Self::open_aof_file(path, start, apply)?;
+        Self::writer(file, true, |f| f.sync_data())
+    }
+    pub fn open_aof_with_sync(
+        path: &Path,
+        apply: impl FnMut(Vec<rr_kernel::Args>) -> io::Result<()>,
+        sync: impl FnMut(&mut std::fs::File) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
+        let file = Self::open_aof_file(path, 0, apply)?;
+        Self::writer(file, true, sync)
+    }
+    fn open_aof_file(
+        path: &Path,
+        start: u64,
+        mut apply: impl FnMut(Vec<rr_kernel::Args>) -> io::Result<()>,
+    ) -> io::Result<std::fs::File> {
         let file = OpenOptions::new()
             .read(true)
             .append(true)
@@ -131,53 +172,106 @@ impl Journal {
                 return Err(invalid());
             }
         }
-        Self::writer(file, true)
+        Ok(file)
     }
-    fn writer(mut file: std::fs::File, raw: bool) -> io::Result<Self> {
+    fn writer(
+        mut file: std::fs::File,
+        raw: bool,
+        mut sync: impl FnMut(&mut std::fs::File) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
+        let shared = Arc::new(Shared {
+            progress: Mutex::new(Progress {
+                prefix: Prefix::default(),
+                failed: false,
+            }),
+            cv: Condvar::new(),
+        });
+        let worker = shared.clone();
         let (tx, rx) = sync_channel::<Record>(128);
         thread::Builder::new()
             .name("journal".into())
             .spawn(move || {
                 while let Ok(first) = rx.recv() {
-                    let mut acks = vec![];
-                    for (v, ack) in std::iter::once(first).chain(rx.try_iter().take(63)) {
-                        let result = if raw {
-                            file.write_all(&v)
+                    let mut batch = vec![first];
+                    batch.extend(rx.try_iter().take(63));
+                    let write_result = batch.iter().try_for_each(|(v, _, _)| {
+                        if raw {
+                            file.write_all(v.as_ref())
                         } else {
                             file.write_all(&(v.len() as u32).to_le_bytes())
-                                .and_then(|_| file.write_all(&v))
-                                .and_then(|_| file.write_all(&crc32fast::hash(&v).to_le_bytes()))
-                        };
-                        if result.is_err() {
-                            std::process::abort()
+                                .and_then(|_| file.write_all(v.as_ref()))
+                                .and_then(|_| file.write_all(&crc32fast::hash(v).to_le_bytes()))
                         }
-                        acks.push(ack);
+                    });
+                    if write_result.is_err() || sync(&mut file).is_err() {
+                        let mut progress = worker.progress.lock().unwrap();
+                        progress.failed = true;
+                        drop(progress);
+                        worker.cv.notify_all();
+                        break;
                     }
-                    if file.sync_data().is_err() {
-                        std::process::abort()
+                    {
+                        let mut progress = worker.progress.lock().unwrap();
+                        for (_, sequence, _) in &batch {
+                            progress
+                                .prefix
+                                .written(LogSequence(*sequence))
+                                .expect("journal sequence gap");
+                        }
+                        let last = batch.last().map_or(0, |(_, sequence, _)| *sequence);
+                        if last > 0 {
+                            progress
+                                .prefix
+                                .synced_through(LogSequence(last))
+                                .expect("journal sync regression");
+                        }
                     }
-                    for ack in acks {
+                    worker.cv.notify_all();
+                    for (_, _, ack) in batch {
                         let _ = ack.send(());
                     }
                 }
             })?;
-        Ok(Self(tx))
+        Ok(Self {
+            tx,
+            shared,
+            next: Mutex::new(0),
+        })
     }
-    pub fn submit<T: Serialize>(&self, value: &T) -> io::Result<Receiver<()>> {
+    pub fn submit<T: Serialize>(&self, value: &T) -> io::Result<Submission> {
         if bincode::serialized_size(value).map_err(|_| invalid())? > LIMIT as u64 {
             return Err(invalid());
         }
         let data = bincode::serialize(value).map_err(|_| invalid())?;
         self.submit_raw(data)
     }
-    pub fn submit_raw(&self, data: Vec<u8>) -> io::Result<Receiver<()>> {
+    pub fn submit_raw(&self, data: impl Into<Arc<[u8]>>) -> io::Result<Submission> {
+        let data: Arc<[u8]> = data.into();
         if data.len() > LIMIT {
             return Err(invalid());
         }
+        let mut next = self.next.lock().unwrap();
+        let sequence = next.checked_add(1).ok_or_else(invalid)?;
         let (tx, rx) = sync_channel(1);
-        self.0
-            .try_send((data, tx))
+        self.tx
+            .try_send((data, sequence, tx))
             .map_err(|_| io::ErrorKind::WouldBlock)?;
-        Ok(rx)
+        *next = sequence;
+        Ok(Submission { ack: rx, sequence })
+    }
+    pub fn written(&self) -> u64 {
+        *self.next.lock().unwrap()
+    }
+    pub fn durable(&self, target: u64) -> bool {
+        durable(&self.shared.progress.lock().unwrap().prefix, target)
+    }
+    pub fn failed(&self) -> bool {
+        self.shared.progress.lock().unwrap().failed
+    }
+    pub fn wait_durable(&self, target: u64, timeout: Option<Duration>) -> bool {
+        let progress = wait_until(&self.shared.progress, &self.shared.cv, timeout, |p| {
+            p.failed || durable(&p.prefix, target)
+        });
+        durable(&progress.prefix, target)
     }
 }

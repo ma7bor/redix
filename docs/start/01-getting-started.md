@@ -48,6 +48,8 @@ ready 127.0.0.1:6380 shards=4 journal=true
 
 Process supervisors and scripts can wait for that line before sending traffic.
 
+To expose a specific Redis compatibility profile instead of the default `7.4.7`, add `--redis-compat-version 8.12.2` (or set `redis-compat-version 8.12.2` in the configuration file). The profile is fixed at startup and changes command metadata, `INFO redis_version`, and whether 8.12-only commands are accepted; it does not change the RESP protocol version.
+
 > [!NOTE]
 > Redix listens on `127.0.0.1:6380` by default. The port differs from Redis (`6379`) on purpose, so both can run side by side while you compare them.
 

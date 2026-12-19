@@ -38,7 +38,7 @@ Run at least three Sentinels on separate hosts so a quorum of two survives one f
 - [ ] Data directory on local SSD or NVMe, owned by the service user, mode `0700`.
 - [ ] `bind` set to a private interface, never a public address.
 - [ ] `requirepass` or an ACL file configured. TLS configured if traffic leaves the host.
-- [ ] Memory sized for the whole dataset plus headroom. Redix does not evict keys (`maxmemory-policy noeviction`).
+- [ ] Memory sized for the working set plus headroom. If using `maxmemory`, choose a policy and keep the limit below the host/container ceiling. The default `maxmemory 0` / `noeviction` never evicts.
 - [ ] Client pools sized under 256 connections per listener per node.
 - [ ] Long-lived connections (Pub/Sub, blocking pops) send a `PING` at least every 300 seconds.
 - [ ] For bounded clock mode: a clock feed that calls `REDIX.CLOCK SYNC` more often than `redix-clock-max-sync-age-ms`.
@@ -129,13 +129,13 @@ The repository's `Dockerfile` builds a two-stage image:
 | Included tools | `redis-cli`, for health checks |
 
 ```sh
-docker build -t redix:1.0.0 .
+docker build -t redix:1.0.1 .
 
 docker run -d --name redix \
   -p 127.0.0.1:6380:6380 \
   -v redix-data:/data \
   --restart unless-stopped \
-  redix:1.0.0
+  redix:1.0.1
 ```
 
 Arguments after the image name replace the default command, so repeat the flags you still need:
@@ -145,7 +145,7 @@ docker run -d --name redix \
   -p 127.0.0.1:6380:6380 \
   -v redix-data:/data \
   -v "$PWD/users.acl:/etc/redix/users.acl:ro" \
-  redix:1.0.0 \
+  redix:1.0.1 \
   --port 6380 --bind 0.0.0.0 --dir /data --shards 8 \
   --journal /data/data.rrj --aclfile /etc/redix/users.acl
 ```
@@ -173,14 +173,14 @@ x-health: &health
 
 services:
   primary:
-    image: redix:1.0.0
+    image: redix:1.0.1
     command: ["--port", "6380", "--bind", "0.0.0.0", "--dir", "/data", "--journal", "/data/data.rrj"]
     volumes: ["primary-data:/data"]
     networks: { redix: { ipv4_address: 172.28.0.10 } }
     healthcheck: *health
 
   replica:
-    image: redix:1.0.0
+    image: redix:1.0.1
     # A replica loads its data from the primary, so no --journal here.
     command: ["--port", "6380", "--bind", "0.0.0.0", "--dir", "/data", "--replicaof", "172.28.0.10", "6380"]
     networks: { redix: { ipv4_address: 172.28.0.11 } }
@@ -188,7 +188,7 @@ services:
     depends_on: { primary: { condition: service_healthy } }
 
   sentinel-1: &sentinel
-    image: redix:1.0.0
+    image: redix:1.0.1
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
@@ -266,7 +266,7 @@ spec:
         fsGroup: 10001
       containers:
         - name: redix
-          image: redix:1.0.0
+          image: redix:1.0.1
           args:
             - --port
             - "6380"
@@ -306,7 +306,7 @@ spec:
 ```
 
 - Without `--shards`, Redix uses the CPU count it can see, capped at 64. Set it to match the CPU request.
-- Set the memory limit equal to the request. A node that hits the limit is killed, not evicted from.
+- Set the container memory limit with headroom above the process and dataset. The default `maxmemory 0` does not evict, so a node that hits the cgroup limit is killed; if enabling `maxmemory`, keep its dataset limit below the cgroup ceiling.
 - Sentinel monitors primaries by IP address, not DNS name. Point it at pod IPs and let it follow failovers from there.
 - In cluster mode, set `--cluster-announce-ip` to the pod IP (from the downward API) so other nodes and clients reach the pod, not the container's view of itself.
 
@@ -404,7 +404,7 @@ redix-commit-wait-max-ms 20
 | Clock | `REDIX.CLOCK STATUS` | `state` is `synchronized` or `free_running` |
 | Security | `ACL LOG 10` | No unexpected denials |
 
-Track memory from the host or container runtime (process RSS, cgroup memory). That is the number to alert on, since Redix never evicts.
+Track process memory from the host or container runtime (RSS, cgroup memory) alongside `INFO memory`. `used_memory` is dataset accounting shared with `MEMORY USAGE`; it excludes process overhead and drives `maxmemory` enforcement, which defaults to unlimited (`maxmemory 0`).
 
 ### Backups
 

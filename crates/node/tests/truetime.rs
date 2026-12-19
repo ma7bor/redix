@@ -134,12 +134,13 @@ fn read_resp(stream: &mut TcpStream) -> Resp {
                 Resp::Bulk(data)
             }
         }
-        b'*' => {
+        b'*' | b'%' => {
             let n: i64 = body.parse().unwrap();
             if n < 0 {
                 Resp::Null
             } else {
-                Resp::Array((0..n as usize).map(|_| read_resp(stream)).collect())
+                let count = if kind == b'%' { n * 2 } else { n };
+                Resp::Array((0..count as usize).map(|_| read_resp(stream)).collect())
             }
         }
         _ => panic!("unexpected RESP prefix {kind}"),
@@ -328,4 +329,63 @@ fn bounded_clock_replica_applies_concrete_effects_while_untrusted() {
     assert_eq!(replica.cmd(&["XLEN", "s"]), Resp::Int(1));
     replica.kill();
     master.kill();
+}
+
+#[test]
+fn compatibility_selector_controls_reported_version_not_protocol() {
+    let mut default = Server::start(&[]);
+    let info = default.cmd(&["INFO", "server"]);
+    assert!(
+        matches!(&info, Resp::Bulk(b) if String::from_utf8_lossy(b).contains("redis_version:7.4.7\r\n"))
+    );
+    default.kill();
+
+    let mut selected = Server::start(&["--redis-compat-version", "8.12.2"]);
+    let info = selected.cmd(&["INFO", "server"]);
+    assert!(
+        matches!(&info, Resp::Bulk(b) if String::from_utf8_lossy(b).contains("redis_version:8.12.2\r\n"))
+    );
+    assert!(matches!(selected.cmd(&["HELLO", "3"]), Resp::Array(_)));
+    let info = selected.cmd(&["INFO", "server"]);
+    assert!(
+        matches!(&info, Resp::Bulk(b) if String::from_utf8_lossy(b).contains("redis_version:8.12.2\r\n"))
+    );
+    selected.kill();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rr-node"))
+        .args(["--port", "0", "--redis-compat-version", "9.9.9"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid redis-compat-version"));
+}
+
+#[test]
+fn command_discovery_matches_selected_profile() {
+    let mut old = Server::start(&[]);
+    assert_eq!(old.cmd(&["COMMAND", "COUNT"]), Resp::Int(250));
+    let info = old.cmd(&["COMMAND", "INFO", "get", "bogus"]);
+    assert!(
+        matches!(&info, Resp::Array(items) if items.len() == 2 && matches!(&items[1], Resp::Null) && matches!(&items[0], Resp::Array(_)))
+    );
+    let docs = old.cmd(&["COMMAND", "DOCS", "get"]);
+    assert!(
+        matches!(&docs, Resp::Array(items) if items.len() == 2 && matches!(&items[0], Resp::Bulk(b) if b == b"get"))
+    );
+    let keys = old.cmd(&["COMMAND", "GETKEYS", "MSET", "a", "1", "b", "2"]);
+    assert_eq!(
+        keys,
+        Resp::Array(vec![Resp::Bulk(b"a".to_vec()), Resp::Bulk(b"b".to_vec())])
+    );
+    old.kill();
+
+    let mut new = Server::start(&["--redis-compat-version", "8.12.2"]);
+    assert_eq!(new.cmd(&["COMMAND", "COUNT"]), Resp::Int(316));
+    let info = new.cmd(&["COMMAND", "INFO", "hsetex"]);
+    assert!(
+        matches!(&info, Resp::Array(items) if items.len() == 1 && matches!(&items[0], Resp::Array(_)))
+    );
+    let keys = new.cmd(&["COMMAND", "GETKEYS", "HSETEX", "k", "FIELDS", "1", "f", "v"]);
+    assert_eq!(keys, Resp::Array(vec![Resp::Bulk(b"k".to_vec())]));
+    new.kill();
 }

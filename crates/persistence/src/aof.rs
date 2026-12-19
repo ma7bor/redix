@@ -208,6 +208,7 @@ pub fn batch(r: &mut impl BufRead) -> io::Result<Option<Vec<Args>>> {
                 | b"XREADGROUP"
                 | b"XTRIM"
                 | b"XAUTOCLAIM"
+                | b"RESTORE"
         ) {
             return Err(invalid());
         }

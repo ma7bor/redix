@@ -186,32 +186,6 @@ pub fn object(s: &mut (impl Dataset + ?Sized), a: &Args) -> Result<R, R> {
         _ => Err(R::err("ERR unknown subcommand")),
     }
 }
-fn data_bytes(d: &Data) -> usize {
-    match d {
-        Data::String(b) => b.len(),
-        Data::List(l) => l.iter().map(|x| x.len() + 16).sum(),
-        Data::Set(s) => s.iter().map(|x| x.len() + 32).sum(),
-        Data::Hash(h) => h.iter().map(|(k, v)| k.len() + v.len() + 48).sum(),
-        Data::Zset(z) => z.keys().map(|k| k.len() + 48).sum(),
-        Data::Stream(st) => {
-            st.entries
-                .values()
-                .map(|fields| {
-                    fields
-                        .iter()
-                        .map(|(a, b)| a.len() + b.len() + 16)
-                        .sum::<usize>()
-                        + 32
-                })
-                .sum::<usize>()
-                + 64
-        }
-        Data::Array(a) => a.elements.len() * 24 + 64,
-        Data::Gcra(_) => 32,
-        Data::Bitmap { payload, .. } => payload.len() + 32,
-        Data::Module { body, .. } => body.len() + 48,
-    }
-}
 pub fn memory(s: &mut (impl Dataset + ?Sized), a: &Args) -> Result<R, R> {
     let sub = a[0].to_ascii_uppercase();
     match sub.as_slice() {
@@ -232,7 +206,7 @@ pub fn memory(s: &mut (impl Dataset + ?Sized), a: &Args) -> Result<R, R> {
                 }
             }
             match s.get(key) {
-                Some(e) => Ok(R::Int((data_bytes(&e.data) + key.len() + 64) as i64)),
+                Some(e) => Ok(R::Int(rr_keyspace::entry_bytes(key, &e) as i64)),
                 None => Ok(R::Null),
             }
         }

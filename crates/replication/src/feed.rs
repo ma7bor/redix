@@ -1,4 +1,5 @@
 //! Consistent snapshots followed by a bounded replication stream with offsets.
+use rr_kernel::wait_until;
 use std::{
     collections::{BTreeMap, VecDeque},
     io::{self, BufRead, BufReader, Read, Write},
@@ -13,13 +14,17 @@ use std::{
 };
 type Block = Arc<[u8]>;
 const BACKLOG_LIMIT: usize = 64 << 20;
+struct ReplicaAck {
+    offset: std::sync::atomic::AtomicU64,
+    aof: std::sync::atomic::AtomicU64,
+}
 struct State {
     replid: String,
     offset: u64,
     backlog: VecDeque<u8>,
     next_replica: u64,
     subscribers: BTreeMap<u64, SyncSender<Block>>,
-    replicas: BTreeMap<u64, Arc<std::sync::atomic::AtomicU64>>,
+    replicas: BTreeMap<u64, Arc<ReplicaAck>>,
 }
 #[derive(Clone)]
 pub struct Feed {
@@ -29,9 +34,9 @@ pub struct Feed {
 pub struct Subscription {
     feed: Feed,
     id: u64,
-    ack: Arc<std::sync::atomic::AtomicU64>,
     rx: Receiver<Block>,
 }
+const GETACK: &[u8] = b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n";
 fn hex_replid() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -71,14 +76,19 @@ impl Feed {
         let offset = g.offset;
         let (tx, rx) = mpsc::sync_channel::<Block>(128);
         g.subscribers.insert(id, tx);
-        let ack = Arc::new(std::sync::atomic::AtomicU64::new(offset));
-        g.replicas.insert(id, ack.clone());
+        g.replicas.insert(
+            id,
+            Arc::new(ReplicaAck {
+                offset: std::sync::atomic::AtomicU64::new(offset),
+                aof: std::sync::atomic::AtomicU64::new(0),
+            }),
+        );
         self.active.store(true, Ordering::Release);
         drop(g);
+        self.state.1.notify_all();
         let sub = Subscription {
             feed: self.clone(),
             id,
-            ack,
             rx,
         };
         (sub, replid, offset)
@@ -98,18 +108,24 @@ impl Feed {
         g.next_replica += 1;
         let (tx, rx) = mpsc::sync_channel::<Block>(128);
         g.subscribers.insert(id, tx);
-        let ack = Arc::new(std::sync::atomic::AtomicU64::new(offset));
-        g.replicas.insert(id, ack.clone());
+        g.replicas.insert(
+            id,
+            Arc::new(ReplicaAck {
+                offset: std::sync::atomic::AtomicU64::new(offset),
+                aof: std::sync::atomic::AtomicU64::new(0),
+            }),
+        );
         self.active.store(true, Ordering::Release);
+        drop(g);
+        self.state.1.notify_all();
         let sub = Subscription {
             feed: self.clone(),
             id,
-            ack,
             rx,
         };
         Some((sub, missed))
     }
-    pub fn publish(&self, frame: Vec<u8>) {
+    pub fn publish(&self, frame: impl Into<Arc<[u8]>>) {
         let block: Block = frame.into();
         let mut g = self.state.0.lock().unwrap();
         g.offset = g.offset.saturating_add(block.len() as u64);
@@ -131,13 +147,38 @@ impl Feed {
         drop(g);
         self.state.1.notify_all();
     }
-    pub fn ack(&self, id: u64, offset: u64) {
+    pub fn ack(&self, id: u64, offset: u64, aof: Option<u64>) {
         let g = self.state.0.lock().unwrap();
-        if let Some(a) = g.replicas.get(&id) {
-            a.fetch_max(offset, Ordering::AcqRel);
+        if let Some(replica) = g.replicas.get(&id) {
+            replica.offset.fetch_max(offset, Ordering::AcqRel);
+            if let Some(aof) = aof {
+                replica.aof.fetch_max(aof, Ordering::AcqRel);
+            }
         }
         drop(g);
         self.state.1.notify_all();
+    }
+    pub fn request_ack(&self) -> bool {
+        let has_subscriber = !self.state.0.lock().unwrap().subscribers.is_empty();
+        if !has_subscriber {
+            return false;
+        }
+        self.publish(Arc::<[u8]>::from(GETACK));
+        true
+    }
+    fn count_acks(state: &State, target: u64, aof: bool) -> usize {
+        state
+            .replicas
+            .values()
+            .filter(|replica| {
+                let ack = if aof { &replica.aof } else { &replica.offset };
+                ack.load(Ordering::Acquire) >= target
+            })
+            .count()
+    }
+    pub fn count_acks_at(&self, target: u64, aof: bool) -> usize {
+        let state = self.state.0.lock().unwrap();
+        Self::count_acks(&state, target, aof)
     }
     fn disconnect(&self, id: u64) {
         let mut g = self.state.0.lock().unwrap();
@@ -146,38 +187,20 @@ impl Feed {
         drop(g);
         self.state.1.notify_all();
     }
-    pub fn wait(&self, numreplicas: usize, timeout: Duration) -> usize {
-        let target = self.offset();
-        let deadline = std::time::Instant::now() + timeout;
-        let (lock, cv) = &*self.state;
-        let mut g = lock.lock().unwrap();
-        loop {
-            let count = g
-                .replicas
-                .values()
-                .filter(|a| a.load(Ordering::Acquire) >= target)
-                .count();
-            if count >= numreplicas || timeout.is_zero() {
-                return count;
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return count;
-            }
-            let wait_for = deadline - now;
-            g = match cv.wait_timeout(g, wait_for) {
-                Ok((guard, _)) => guard,
-                Err(e) => e.into_inner().0,
-            };
-        }
+    pub fn wait_acks(
+        &self,
+        target: u64,
+        required: usize,
+        timeout: Option<Duration>,
+        aof: bool,
+    ) -> usize {
+        let state = wait_until(&self.state.0, &self.state.1, timeout, |state| {
+            Self::count_acks(state, target, aof) >= required
+        });
+        Self::count_acks(&state, target, aof)
     }
     pub fn replicas_acked(&self) -> usize {
-        let target = self.offset();
-        let g = self.state.0.lock().unwrap();
-        g.replicas
-            .values()
-            .filter(|a| a.load(Ordering::Acquire) >= target)
-            .count()
+        self.count_acks_at(self.offset(), false)
     }
 }
 impl Drop for Subscription {
@@ -215,7 +238,6 @@ impl Subscription {
         let closed = disconnected.clone();
         let feed = self.feed.clone();
         let id = self.id;
-        let ack = self.ack.clone();
         thread::Builder::new()
             .name("replica-acks".into())
             .spawn(move || {
@@ -225,14 +247,17 @@ impl Subscription {
                         && a[0].eq_ignore_ascii_case(b"replconf")
                         && a[1].eq_ignore_ascii_case(b"ack")
                     {
-                        if let Some(n) = a[2].strip_prefix(b"") {
-                            let _ = n;
-                        }
                         if let Ok(s) = std::str::from_utf8(&a[2])
                             && let Ok(off) = s.parse::<u64>()
                         {
-                            ack.fetch_max(off, Ordering::AcqRel);
-                            feed.ack(id, off);
+                            let aof = if a.len() >= 5 && a[3].eq_ignore_ascii_case(b"fack") {
+                                std::str::from_utf8(&a[4])
+                                    .ok()
+                                    .and_then(|s| s.parse::<u64>().ok())
+                            } else {
+                                None
+                            };
+                            feed.ack(id, off, aof);
                         }
                     } else {
                         break;
@@ -242,7 +267,7 @@ impl Subscription {
             })?;
         let result = (|| {
             while !disconnected.load(Ordering::Acquire) {
-                match self.rx.recv_timeout(Duration::from_secs(2)) {
+                match self.rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(bytes) => {
                         socket.write_all(&bytes)?;
                     }

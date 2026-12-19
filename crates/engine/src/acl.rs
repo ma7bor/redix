@@ -345,6 +345,7 @@ impl Acl {
             .get(user)
             .is_some_and(|u| u.enabled && u.root.is_unrestricted())
     }
+    #[inline]
     pub fn generation(&self) -> u64 {
         self.version.load(Ordering::Acquire)
     }

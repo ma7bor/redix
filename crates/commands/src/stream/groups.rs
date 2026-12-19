@@ -284,7 +284,7 @@ pub(super) fn xreadgroup(a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> R
 pub(super) fn xack(a: &Args, s: &mut (impl Dataset + ?Sized), _t: i64) -> Result<R, R> {
     let (mut st, deadline, exists) = load(s, &a[0])?;
     if !exists || !st.groups.contains_key(&a[1]) {
-        return Err(nogroup());
+        return Ok(R::Int(0));
     }
     let mut ids = vec![];
     for raw in &a[2..] {
@@ -311,6 +311,9 @@ pub(super) fn xpending(a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
     if a.len() == 2 {
         let mut consumers: Vec<(Vec<u8>, usize)> = vec![];
         for p in g.pending.values() {
+            if p.consumer.is_empty() {
+                continue;
+            }
             if let Some(e) = consumers.iter_mut().find(|(n, _)| n == &p.consumer) {
                 e.1 += 1;
             } else {
@@ -362,7 +365,7 @@ pub(super) fn xpending(a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
         if *id > end || (end_excl && *id == end) {
             continue;
         }
-        if t.saturating_sub(p.delivery_time) < min_idle {
+        if !p.consumer.is_empty() && t.saturating_sub(p.delivery_time) < min_idle {
             continue;
         }
         if let Some(c) = consumer_filter
@@ -379,7 +382,11 @@ pub(super) fn xpending(a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
                 R::Array(vec![
                     R::Bulk(fmt_id(id)),
                     R::Bulk(p.consumer.clone()),
-                    R::Int((t.saturating_sub(p.delivery_time)).max(0)),
+                    R::Int(if p.consumer.is_empty() {
+                        -1
+                    } else {
+                        t.saturating_sub(p.delivery_time).max(0)
+                    }),
                     R::Int(p.delivery_count as i64),
                 ])
             })
@@ -472,14 +479,14 @@ pub(super) fn xclaim(a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Resul
     for id in ids {
         let has_entry = st.entries.contains_key(&id);
         if let Some(p) = g.pending.get(&id).cloned() {
-            if t.saturating_sub(p.delivery_time) < min_idle {
+            if !p.consumer.is_empty() && t.saturating_sub(p.delivery_time) < min_idle {
                 continue;
             }
             let mut np = p;
             np.consumer = consumer.clone();
             np.delivery_time = time.unwrap_or_else(|| t.saturating_sub(idle.unwrap_or(0)));
             if !justid {
-                np.delivery_count += 1;
+                np.delivery_count = np.delivery_count.saturating_add(1);
             }
             if let Some(r) = retry {
                 np.delivery_count = r;
@@ -547,42 +554,69 @@ pub(super) fn xautoclaim(a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> R
         return Err(nogroup());
     }
     let consumer = &a[2];
-    let g = st.groups.get_mut(&a[1]).unwrap();
+    let StreamData {
+        entries, groups, ..
+    } = &mut st;
+    let g = groups.get_mut(&a[1]).unwrap();
     g.consumers
         .entry(consumer.clone())
         .or_insert(ConsumerState {
             seen_time: t,
             active_time: t,
         });
-    let candidates: Vec<StreamId> = g
-        .pending
-        .iter()
-        .filter(|(id, p)| **id >= start_id && t.saturating_sub(p.delivery_time) >= min_idle)
-        .map(|(id, _)| *id)
-        .take(count)
-        .collect();
+    let ids: Vec<StreamId> = g.pending.range(start_id..).map(|(id, _)| *id).collect();
     let mut out = vec![];
     let mut deleted = vec![];
-    for id in candidates {
+    let mut changed = false;
+    let mut used = 0usize;
+    let mut cursor = StreamId::default();
+    for (idx, id) in ids.iter().copied().enumerate() {
+        if used >= count {
+            cursor = id;
+            break;
+        }
+        let Some(pending) = g.pending.get(&id) else {
+            continue;
+        };
+        if !entries.contains_key(&id) {
+            g.pending.remove(&id);
+            deleted.push(R::Bulk(fmt_id(id)));
+            changed = true;
+            used += 1;
+            continue;
+        }
+        let eligible =
+            pending.consumer.is_empty() || t.saturating_sub(pending.delivery_time) >= min_idle;
+        if !eligible {
+            continue;
+        }
         let p = g.pending.get_mut(&id).unwrap();
         p.consumer = consumer.clone();
         p.delivery_time = t;
         if !justid {
-            p.delivery_count += 1;
+            p.delivery_count = p.delivery_count.saturating_add(1);
         }
-        if let Some(f) = st.entries.get(&id) {
+        changed = true;
+        used += 1;
+        if let Some(f) = entries.get(&id) {
             if justid {
                 out.push(R::Bulk(fmt_id(id)));
             } else {
                 out.push(entry_reply(id, f));
             }
-        } else {
-            deleted.push(R::Bulk(fmt_id(id)));
+        }
+        if used >= count
+            && let Some(next) = ids.get(idx + 1)
+        {
+            cursor = *next;
+            break;
         }
     }
-    save(s, &a[0], st, deadline);
+    if changed {
+        save(s, &a[0], st, deadline);
+    }
     Ok(R::Array(vec![
-        R::Bulk(b"0-0".to_vec()),
+        R::Bulk(fmt_id(cursor)),
         R::Array(out),
         R::Array(deleted),
     ]))

@@ -228,3 +228,71 @@ fn width_and_free_running_holdover_fail_closed() {
     thread::sleep(Duration::from_millis(40));
     assert_eq!(clock.sample().state, ClockState::Unsynchronized);
 }
+
+#[test]
+fn trusted_states_policy_and_commit_wait_wakeup() {
+    let mut c = config();
+    c.trusted_states = "synchronized".into();
+    let clock = TrueTime::new(c).unwrap();
+    let now = now_ns();
+    clock.sync(now - 500_000, now + 500_000).unwrap();
+    clock.set_state(ClockState::FreeRunning).unwrap();
+    let sample = clock.sample();
+    assert_eq!(sample.state, ClockState::FreeRunning);
+    assert!(!sample.trusted());
+    assert!(matches!(
+        clock.assign_commit_ts(),
+        Err(ClockError::Untrusted(ClockState::FreeRunning))
+    ));
+    assert!(matches!(
+        clock.fencing_token(),
+        Err(ClockError::Untrusted(ClockState::FreeRunning))
+    ));
+    clock.set_state(ClockState::Synchronized).unwrap();
+    assert!(clock.sample().trusted());
+    assert!(clock.assign_commit_ts().is_ok());
+}
+
+#[test]
+fn commit_wait_wakes_on_trust_loss_before_deadline() {
+    let clock = TrueTime::new(config()).unwrap();
+    let now = now_ns();
+    clock.sync(now - 500_000, now + 500_000).unwrap();
+    let ts = clock.assign_commit_ts().unwrap();
+    let target = ts + 10_000_000;
+    let c = clock.clone();
+    let starter = std::thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        c.set_state(ClockState::Unsynchronized).unwrap();
+    });
+    let started = std::time::Instant::now();
+    let result = clock.commit_wait(target, Some(2_000));
+    assert!(matches!(
+        result,
+        Err(ClockError::Untrusted(ClockState::Unsynchronized))
+    ));
+    assert!(started.elapsed() < Duration::from_millis(1_000));
+    starter.join().unwrap();
+}
+
+#[test]
+fn reset_and_invalid_resync_fail_closed_without_losing_monotonic_bounds() {
+    let clock = TrueTime::new(config()).unwrap();
+    let now = now_ns();
+    clock.sync(now - 500_000, now + 500_000).unwrap();
+    let first = clock.sample();
+    clock.reset().unwrap();
+    assert_eq!(clock.sample().state, ClockState::Unknown);
+    assert!(!clock.sample().trusted());
+    let backwards = now - 5_000_000;
+    assert!(matches!(
+        clock.sync(backwards - 100_000, backwards + 100_000),
+        Err(ClockError::Disrupted)
+    ));
+    assert_eq!(clock.sample().state, ClockState::Disrupted);
+    assert!(!clock.sample().trusted());
+    let _ = first;
+    clock.reset().unwrap();
+    clock.sync(now - 200_000, now + 200_000).unwrap();
+    assert!(clock.sample().trusted());
+}

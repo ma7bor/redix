@@ -4,7 +4,16 @@ use std::{io, net::TcpListener};
 pub(crate) fn is_blocking(name: &str) -> bool {
     matches!(
         name,
-        "BLPOP" | "BRPOP" | "BLMOVE" | "BRPOPLPUSH" | "BLMPOP" | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP"
+        "WAIT"
+            | "WAITAOF"
+            | "BLPOP"
+            | "BRPOP"
+            | "BLMOVE"
+            | "BRPOPLPUSH"
+            | "BLMPOP"
+            | "BZPOPMIN"
+            | "BZPOPMAX"
+            | "BZMPOP"
     )
 }
 pub(crate) fn client_info(id: u64, cmd: &str, user: &str, resp: i64) -> String {

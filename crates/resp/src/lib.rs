@@ -15,4 +15,6 @@ pub fn null_frame(version: Protocol, out: &Outcome<'_>) -> Option<&'static [u8]>
 }
 
 mod wire;
-pub use wire::{parse_buffer, read, write};
+pub use wire::{
+    SmallFrame, parse_buffer, parse_small_frame_into, read, write, write_bulk, write_bulk_header,
+};
