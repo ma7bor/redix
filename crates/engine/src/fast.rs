@@ -71,6 +71,20 @@ impl Connection {
         key: &[u8],
         f: impl FnOnce(FastRead<'_>) -> R,
     ) -> Option<R> {
+        self.try_fast_get_with_seed(db, key, self.hash_seed, f)
+    }
+    #[inline(always)]
+    pub fn hash_seed(&self) -> u64 {
+        self.hash_seed
+    }
+    #[inline(always)]
+    pub fn try_fast_get_with_seed<R>(
+        &self,
+        db: u8,
+        key: &[u8],
+        seed: u64,
+        f: impl FnOnce(FastRead<'_>) -> R,
+    ) -> Option<R> {
         if self
             .engine
             .fast_blocked
@@ -80,7 +94,7 @@ impl Connection {
         {
             return None;
         }
-        let hash = rr_kernel::key_hash(db, key);
+        let hash = rr_kernel::key_hash_with_seed(seed, db, key);
         let shard = owner_hash(hash, self.engine.shards.len());
         let guard = self.engine.shards[shard].read().unwrap();
         let result = match guard.lookup_handle_hashed(db, key, hash) {
@@ -114,6 +128,17 @@ impl Connection {
     /// required.
     #[inline(always)]
     pub fn fast_set_string(&mut self, db: u8, key: &[u8], value: &[u8]) -> bool {
+        let seed = self.hash_seed;
+        self.fast_set_string_with_seed(db, key, value, seed)
+    }
+    #[inline(always)]
+    pub fn fast_set_string_with_seed(
+        &mut self,
+        db: u8,
+        key: &[u8],
+        value: &[u8],
+        seed: u64,
+    ) -> bool {
         let engine = &self.engine;
         if engine
             .fast_blocked
@@ -123,7 +148,7 @@ impl Connection {
         {
             return false;
         }
-        let hash = rr_kernel::key_hash(db, key);
+        let hash = rr_kernel::key_hash_with_seed(seed, db, key);
         let shard = owner_hash(hash, engine.shards.len());
         let mut guard = engine.shards[shard].write().unwrap();
         guard.replace_string_hashed(db, key, value, hash);

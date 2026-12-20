@@ -1,0 +1,150 @@
+{
+  "metadata": {
+    "date_utc": "2026-12-20T19:44:52Z",
+    "date_local": "2026-12-20T21:44:52+0200",
+    "hostname": "Hazems-MacBook-Pro.local",
+    "platform": "macOS-15.7.5-x86_64-i386-64bit",
+    "uname": "Darwin Hazems-MacBook-Pro.local 24.6.0 Darwin Kernel Version 24.6.0: Fri Feb 27 19:33:24 PST 2026; root:xnu-11417.140.69.709.8~1/RELEASE_X86_64 x86_64",
+    "macos_version": "15.7.5",
+    "cpu_brand": "Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz",
+    "physical_cpus": 8,
+    "logical_cpus": 16,
+    "memory_bytes": 17179869184,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+    "baseline": {
+      "label": "canary",
+      "git_commit": "8956fd7",
+      "binary": ".tmp/base-target/release/rr-node",
+      "binary_sha256": "9e181f5a4c38813e69d74123fe1bcf588dd7adc504726ff386219775f7a87827"
+    },
+    "current": {
+      "label": "current",
+      "git_commit": "b0bd1b779f6d6b5022ed150030e951b894e772fa",
+      "working_tree_dirty": true,
+      "dirty_diff_sha256": "7f68e4bc96a9e0bfb26acd6d9b6da7b57b7da7159158b0315855a44555315bc2",
+      "binary": "target/release/rr-node",
+      "binary_sha256": "0120cfdb7e54e67b1b5b2bdd1c402f37514c8c6d0c23f23b71ddf662880489c7"
+    },
+    "benchmark_client": {
+      "source": "tools/benchmark_client.c",
+      "sha256": "9c25fe8703b01e3874ccc924d07a4244029ae8d17d1eacacfde0592c833bdb29",
+      "compile": "cc -O3 -pthread -o .tmp/benchmark_client tools/benchmark_client.c",
+      "usage": "benchmark_client 127.0.0.1 PORT CLIENTS PIPELINE OPS MODE 1024"
+    },
+    "protocol": {
+      "value_bytes": 64,
+      "keyspace_keys": 1024,
+      "transport": "loopback TCP 127.0.0.1",
+      "redix_shards": 16,
+      "clock": "legacy (default)",
+      "persistence": "memory only",
+      "workloads": [
+        "get",
+        "set",
+        "mixed (80/20 GET/SET)"
+      ],
+      "configurations": [
+        "1 client, pipeline 256",
+        "16 clients, pipeline 16"
+      ],
+      "timed_ops_per_trial": 3000000,
+      "trials_per_configuration_workload": 5,
+      "trial_order": "alternating paired canary/current order",
+      "validation": "all replies validated by C client; errors must be 0"
+    },
+    "host_load_at_benchmark_start": "4.39 4.56 4.53",
+    "raw_trial_rows_saved": false,
+    "notes": "Summary capture of paired benchmark run; medians and paired deltas are from the alternating paired trials. Raw stdout is preserved verbatim in 2026-12-20-fastpath.txt."
+  },
+  "results": {
+    "1c-P256": {
+      "get": {
+        "canary": {
+          "median_rps": 3886257,
+          "server_user_us_per_op": 0.097,
+          "server_sys_us_per_op": 0.053
+        },
+        "current": {
+          "median_rps": 5035230,
+          "server_user_us_per_op": 0.053,
+          "server_sys_us_per_op": 0.047
+        },
+        "delta_median_pct": 29.57,
+        "delta_paired_median_pct": 29.57
+      },
+      "set": {
+        "canary": {
+          "median_rps": 4200880,
+          "server_user_us_per_op": 0.103,
+          "server_sys_us_per_op": 0.043
+        },
+        "current": {
+          "median_rps": 4901921,
+          "server_user_us_per_op": 0.063,
+          "server_sys_us_per_op": 0.047
+        },
+        "delta_median_pct": 16.69,
+        "delta_paired_median_pct": 12.51
+      },
+      "mixed": {
+        "canary": {
+          "median_rps": 4454892,
+          "server_user_us_per_op": 0.093,
+          "server_sys_us_per_op": 0.04
+        },
+        "current": {
+          "median_rps": 5543022,
+          "server_user_us_per_op": 0.057,
+          "server_sys_us_per_op": 0.037
+        },
+        "delta_median_pct": 24.43,
+        "delta_paired_median_pct": 24.57
+      }
+    },
+    "16c-P16": {
+      "get": {
+        "canary": {
+          "median_rps": 2715153,
+          "server_user_us_per_op": 0.24,
+          "server_sys_us_per_op": 0.6
+        },
+        "current": {
+          "median_rps": 2751703,
+          "server_user_us_per_op": 0.16,
+          "server_sys_us_per_op": 0.567
+        },
+        "delta_median_pct": 1.35,
+        "delta_paired_median_pct": 1.6
+      },
+      "set": {
+        "canary": {
+          "median_rps": 2665593,
+          "server_user_us_per_op": 0.273,
+          "server_sys_us_per_op": 0.597
+        },
+        "current": {
+          "median_rps": 2723314,
+          "server_user_us_per_op": 0.197,
+          "server_sys_us_per_op": 0.57
+        },
+        "delta_median_pct": 2.17,
+        "delta_paired_median_pct": 2.26
+      },
+      "mixed": {
+        "canary": {
+          "median_rps": 2627377,
+          "server_user_us_per_op": 0.277,
+          "server_sys_us_per_op": 0.657
+        },
+        "current": {
+          "median_rps": 2711372,
+          "server_user_us_per_op": 0.173,
+          "server_sys_us_per_op": 0.577
+        },
+        "delta_median_pct": 3.2,
+        "delta_paired_median_pct": 3.44
+      }
+    }
+  }
+}

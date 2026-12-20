@@ -67,16 +67,23 @@ pub const OK: Reply = Reply::Status("OK");
 /// Fast, process-seeded key hash used for shard and page placement.
 /// Dictionary collision resistance remains with the standard `HashMap` hasher.
 #[inline(always)]
-pub fn key_hash(db: u8, key: &[u8]) -> u64 {
+pub fn key_hash_seed() -> u64 {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     use std::sync::OnceLock;
     static SEED: OnceLock<u64> = OnceLock::new();
-    let seed = *SEED.get_or_init(|| {
+    *SEED.get_or_init(|| {
         let mut h = RandomState::new().build_hasher();
         h.write_u64(0x9e37_79b9_7f4a_7c15);
         h.finish()
-    });
+    })
+}
+#[inline(always)]
+pub fn key_hash(db: u8, key: &[u8]) -> u64 {
+    key_hash_with_seed(key_hash_seed(), db, key)
+}
+#[inline(always)]
+pub fn key_hash_with_seed(seed: u64, db: u8, key: &[u8]) -> u64 {
     let h = seed ^ (db as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (key.len() as u64);
     if key.len() == 16 {
         let (prefix, suffix) = key.split_at(8);

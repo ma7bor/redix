@@ -1,0 +1,13 @@
+configuration,workload,server,median_rps,server_user_us_per_op,server_sys_us_per_op,redix_over_redis_ratio,delta_median_pct,delta_paired_median_pct
+1c-P256,get,redis,1201932,0.7,0.05,,,
+1c-P256,get,redix,6176614,0.047,0.037,5.14x,+413.89,+435.22
+1c-P256,set,redis,840045,1.053,0.06,,,
+1c-P256,set,redix,6489405,0.05,0.033,7.73x,+672.51,+688.56
+1c-P256,mixed,redis,871841,0.947,0.063,,,
+1c-P256,mixed,redix,4694740,0.063,0.043,5.38x,+438.49,+438.98
+16c-P16,get,redis,687126,0.99,0.447,,,
+16c-P16,get,redix,2478180,0.193,0.727,3.61x,+260.66,+260.79
+16c-P16,set,redis,565433,1.347,0.42,,,
+16c-P16,set,redix,2639778,0.207,0.627,4.67x,+366.86,+371.07
+16c-P16,mixed,redis,640039,1.1,0.463,,,
+16c-P16,mixed,redix,2448692,0.21,0.727,3.83x,+282.58,+285.65

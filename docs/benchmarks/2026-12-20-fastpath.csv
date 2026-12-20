@@ -1,0 +1,7 @@
+configuration,workload,baseline,baseline_median_rps,current_median_rps,delta_median_pct,delta_paired_median_pct,baseline_server_user_us_per_op,current_server_user_us_per_op,baseline_server_sys_us_per_op,current_server_sys_us_per_op
+1c-P256,get,canary,3886257,5035230,29.57,29.57,0.097,0.053,0.053,0.047
+1c-P256,set,canary,4200880,4901921,16.69,12.51,0.103,0.063,0.043,0.047
+1c-P256,mixed,canary,4454892,5543022,24.43,24.57,0.093,0.057,0.04,0.037
+16c-P16,get,canary,2715153,2751703,1.35,1.6,0.24,0.16,0.6,0.567
+16c-P16,set,canary,2665593,2723314,2.17,2.26,0.273,0.197,0.597,0.57
+16c-P16,mixed,canary,2627377,2711372,3.2,3.44,0.277,0.173,0.657,0.577

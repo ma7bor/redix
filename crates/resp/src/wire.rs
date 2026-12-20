@@ -142,7 +142,10 @@ fn fast_bulk(b: &[u8], p: usize) -> Option<(&[u8], usize)> {
     if s.len() >= 5 && s[0] == b'$' {
         let d0 = s[1];
         let d1 = s[2];
-        if (b'1'..=b'9').contains(&d0) && d1.is_ascii_digit() && s[3] == b'\r' && s[4] == b'\n' {
+        if (b'1'..=b'9').contains(&d0)
+            && d1.is_ascii_digit()
+            && u16::from_le_bytes([s[3], s[4]]) == 0x0a0d
+        {
             let len = (d0 - b'0') as usize * 10 + (d1 - b'0') as usize;
             if len > MAX_BULK {
                 return None;
@@ -151,7 +154,7 @@ fn fast_bulk(b: &[u8], p: usize) -> Option<(&[u8], usize)> {
             if s.len() < body_end + 2 {
                 return None;
             }
-            if s[body_end] != b'\r' || s[body_end + 1] != b'\n' {
+            if u16::from_le_bytes([s[body_end], s[body_end + 1]]) != 0x0a0d {
                 return None;
             }
             return Some((&s[5..body_end], p + body_end + 2));

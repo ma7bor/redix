@@ -256,6 +256,7 @@ impl rr_transport::Client for Client {
         let acl_gen = self.acl_gen;
         let acl = &self.acl;
         let conn = &mut self.session.backend_mut().conn;
+        let seed = conn.hash_seed();
         loop {
             if !(fast_ok && acl_gen == acl.generation()) {
                 break;
@@ -265,15 +266,16 @@ impl rr_transport::Client for Client {
             };
             match frame {
                 rr_resp::FastFrame::Get { key, next } => {
-                    let handled =
-                        conn.try_fast_get(db, key, |read| write_fast_get(out, protocol, read));
+                    let handled = conn.try_fast_get_with_seed(db, key, seed, |read| {
+                        write_fast_get(out, protocol, read)
+                    });
                     if handled.is_none() {
                         break;
                     }
                     cursor = next;
                 }
                 rr_resp::FastFrame::Set { key, value, next } => {
-                    if !conn.fast_set_string(db, key, value) {
+                    if !conn.fast_set_string_with_seed(db, key, value, seed) {
                         break;
                     }
                     out.bytes_mut().extend_from_slice(b"+OK\r\n");

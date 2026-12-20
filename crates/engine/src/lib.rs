@@ -73,6 +73,7 @@ pub struct Engine {
 }
 pub struct Connection {
     engine: Arc<Engine>,
+    hash_seed: u64,
     watched: BTreeMap<Id, Watch>,
     client: u64,
     serial: u64,
@@ -141,6 +142,7 @@ impl Engine {
     pub fn connect(self: &Arc<Self>, client: u64) -> Connection {
         Connection {
             engine: self.clone(),
+            hash_seed: rr_kernel::key_hash_seed(),
             watched: BTreeMap::new(),
             client,
             serial: 0,

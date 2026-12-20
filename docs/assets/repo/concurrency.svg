@@ -114,14 +114,14 @@
     <rect width="346" height="426" rx="18" fill="#091021" stroke="#1d315a"/>
     <text x="24" y="32" fill="#cfe8ff" class="mono" font-size="13" letter-spacing="3">SELECTED WORKLOAD</text>
     <text id="viewLabel" x="24" y="59" fill="#9dff00" class="mono" font-size="11" letter-spacing="2">GET · OPS/SEC</text>
-    <text id="peakValue" x="24" y="128" fill="#9dff00" class="mono" font-size="48" font-weight="700" filter="url(#glow)">2,399,981</text>
+    <text id="peakValue" x="24" y="128" fill="#9dff00" class="mono" font-size="48" font-weight="700" filter="url(#glow)">6,176,614</text>
     <text x="24" y="152" fill="#6f8bb8" class="mono" font-size="10" letter-spacing="2">REDIX MEASURED THROUGHPUT</text>
 
     <g transform="translate(24 174)">
       <rect width="298" height="74" rx="12" fill="#070e1d" stroke="#1d315a"/>
       <text x="16" y="25" fill="#00f5ff" class="mono" font-size="10" letter-spacing="2">REDIS 7.4.7 BASELINE</text>
-      <text id="redisPeak" x="282" y="25" text-anchor="end" fill="#dffbff" class="mono" font-size="15" font-weight="700">665,733</text>
-      <text id="leadValue" x="16" y="56" fill="#ff2bd6" class="mono" font-size="14" font-weight="700">3.61× THROUGHPUT</text>
+      <text id="redisPeak" x="282" y="25" text-anchor="end" fill="#dffbff" class="mono" font-size="15" font-weight="700">1,201,932</text>
+      <text id="leadValue" x="16" y="56" fill="#ff2bd6" class="mono" font-size="14" font-weight="700">5.14× THROUGHPUT</text>
       <text x="282" y="56" text-anchor="end" fill="#55729e" class="mono" font-size="9">REDIX / REDIS</text>
     </g>
 
@@ -148,9 +148,9 @@
     <g tabindex="0">
       <rect x="284" y="54" width="246" height="106" rx="12" fill="#070e1d" stroke="#00f5ff"/>
       <text x="302" y="80" fill="#00f5ff" class="mono" font-size="13" font-weight="700">02 / MEASURED OUTCOME</text>
-      <text x="302" y="104" fill="#cfe8ff" class="mono" font-size="10">Redix reached 2,399,981 ops/s</text>
-      <text x="302" y="122" fill="#cfe8ff" class="mono" font-size="10">on GET, 2,353,725 ops/s on SET,</text>
-      <text x="302" y="140" fill="#cfe8ff" class="mono" font-size="10">and 2,476,170 ops/s on 80/20 mixed.</text>
+      <text x="302" y="104" fill="#cfe8ff" class="mono" font-size="10">Redix reached 6,176,614 ops/s</text>
+      <text x="302" y="122" fill="#cfe8ff" class="mono" font-size="10">on GET, 6,489,405 ops/s on SET,</text>
+      <text x="302" y="140" fill="#cfe8ff" class="mono" font-size="10">and 4,694,740 ops/s on 80/20 mixed.</text>
     </g>
     <g tabindex="0">
       <rect x="544" y="54" width="246" height="106" rx="12" fill="#070e1d" stroke="#ff2bd6"/>
@@ -173,26 +173,26 @@
       var views = {
         get: {
           label: 'GET · OPS/SEC',
-          redis: 665733,
-          redix: 2399981,
-          ratio: '3.61× THROUGHPUT'
+          redis: 1201932,
+          redix: 6176614,
+          ratio: '5.14× THROUGHPUT'
         },
         set: {
           label: 'SET · OPS/SEC',
-          redis: 493200,
-          redix: 2353725,
-          ratio: '4.77× THROUGHPUT'
+          redis: 840045,
+          redix: 6489405,
+          ratio: '7.73× THROUGHPUT'
         },
         mixed: {
           label: '80/20 MIXED · OPS/SEC',
-          redis: 595899,
-          redix: 2476170,
-          ratio: '4.16× THROUGHPUT'
+          redis: 871841,
+          redix: 4694740,
+          ratio: '5.38× THROUGHPUT'
         }
       };
       var order = ['get', 'set', 'mixed'];
       var xLabels = ['GET', 'SET', '80/20 MIXED'];
-      var max = 2476170;
+      var max = 6489405;
       var bottom = 236;
       var ns = 'http://www.w3.org/2000/svg';
       function el(tag, attrs, text) {

@@ -22,6 +22,29 @@ This directory stores timestamped, machine-readable benchmark runs used in the d
 
 The benchmark client sources live in `tools/benchmark_client.c` and `tools/bulk_read_client.c`; both are validated C clients compiled with `cc -O3 -pthread`.
 
+
+## 2026-12-20 fast-path optimization pair
+
+- Run date: **20 December 2026** (`2026-12-20T19:44:52Z`, local `2026-12-20T21:44:52+0200`)
+- Host: Intel Core i9-9880H (8 physical cores / 16 threads), 16 GB RAM, macOS 15.7.5
+- Baseline: canary `8956fd7`, binary `.tmp/base-target/release/rr-node`, SHA-256 `9e181f5a4c38813e69d74123fe1bcf588dd7adc504726ff386219775f7a87827`
+- Current: `b0bd1b779f6d6b5022ed150030e951b894e772fa` plus dirty working-tree diff SHA-256 `7f68e4bc96a9e0bfb26acd6d9b6da7b57b7da7159158b0315855a44555315bc2`; binary `target/release/rr-node`, SHA-256 `0120cfdb7e54e67b1b5b2bdd1c402f37514c8c6d0c23f23b71ddf662880489c7`
+- Protocol: validated C loopback client, 1,024 keys, 64-byte values, `--shards 16`, memory-only, legacy clock; 5 alternating paired trials of 3,000,000 timed operations per `(configuration, workload)`; zero reply errors
+- Configurations: `1c-P256` (1 client, pipeline 256) and `16c-P16` (16 clients, pipeline 16)
+- Files: `2026-12-20-fastpath.json` (structured summary + provenance), `2026-12-20-fastpath.csv` (summary rows), `2026-12-20-fastpath.txt` (verbatim captured output)
+- Note: `raw_trial_rows_saved` is false for this capture; the summary output is preserved exactly.
+
 ### Interpretation note
 
 This run was conducted under sustained background load. On this host, a no-op loopback TCP responder measured roughly 2.4–2.7M req/s under the same blocking 16-client/pipeline-16 protocol. The Redix wall-clock ratios in this run are therefore limited by the local loopback round-trip/scheduling ceiling rather than server user-space work; the saved JSON records per-operation server user and system CPU so the lower Redix user-space cost (0.29 µs GET / 0.33 µs SET versus Redis 1.02 µs / 1.53 µs) can be checked directly.
+
+## 2026-12-20 Redis vs Redix fast-path bench
+
+- Run date: **20 December 2026** (`2026-12-20T19:55:00Z` UTC, local `2026-12-20T21:55:00+0200`); host: Intel Core i9-9880H (8 physical / 16 logical cores), 16 GB RAM, macOS 15.7.5
+- Redis: `/usr/local/bin/redis-server` 7.4.7 (`--bind 127.0.0.1 --port PORT --dir TMP --save '' --appendonly no`)
+- Redix: `target/release/rr-node --port PORT --shards 16`, release `lto = "fat"`, `codegen-units = 1`; binary SHA-256 `0120cfdb7e54e67b1b5b2bdd1c402f37514c8c6d0c23f23b71ddf662880489c7`
+- Source state: commit `b0bd1b779f6d6b5022ed150030e951b894e772fa` with dirty working-tree diff SHA-256 `7f68e4bc96a9e0bfb26acd6d9b6da7b57b7da7159158b0315855a44555315bc2`
+- Protocol: validated C loopback client, 1,024 keys, 64-byte values, memory-only, legacy clock; 5 alternating paired trials of 3,000,000 timed operations per `(configuration, workload)`; zero reply errors; host load at start `5.86 6.41 5.69`
+- Configurations: `1c-P256` and `16c-P16`; Redis vs Redix medians: 1c-P256 GET 6.18M vs 1.20M (5.14×), SET 6.49M vs 0.84M (7.73×), Mixed 4.69M vs 0.87M (5.38×); 16c-P16 GET 2.48M vs 0.69M (3.61×), SET 2.64M vs 0.57M (4.67×), Mixed 2.45M vs 0.64M (3.83×)
+- Files: `2026-12-20-redis-vs-redix.json`, `2026-12-20-redis-vs-redix.csv`, `2026-12-20-redis-vs-redix.txt`
+

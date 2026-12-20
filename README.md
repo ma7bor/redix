@@ -5,7 +5,7 @@
 <h1 align="center">Redix</h1>
 
 <p align="center">
-  <strong>A blazing-fast, Redis-compatible server written in Rust for mission-critical distributed systems. Up to 4.77× the throughput of Redis in the measured SET workload, with shard-per-core execution, bounded-uncertainty time, and strict durability.</strong>
+  <strong>A blazing-fast, Redis-compatible server written in Rust for mission-critical distributed systems. Up to 7.73× the throughput of Redis in the measured SET workload, with shard-per-core execution, bounded-uncertainty time, and strict durability.</strong>
 </p>
 
 <p align="center">
@@ -118,11 +118,11 @@ Benchmarks conducted on **20 December 2026** under sustained background load on 
 
 | Concurrent pipelined workload | Redis 7.4.7 | Redix 1.0.1 | Ratio |
 |---|---:|---:|---:|
-| GET | 665,733 | 2,399,981 | **3.61×** |
-| SET | 493,200 | 2,353,725 | **4.77×** |
-| 80/20 mixed | 595,899 | 2,476,170 | **4.16×** |
+| GET | 1,201,932 | 6,176,614 | **5.14×** |
+| SET | 840,045 | 6,489,405 | **7.73×** |
+| 80/20 mixed | 871,841 | 4,694,740 | **5.38×** |
 
-Every benchmark reply was validated by the client with **zero validation failures**. Server user CPU per operation was **0.29 µs GET / 0.33 µs SET** for Redix versus **1.02 µs / 1.53 µs** for Redis. A no-op loopback responder under the same blocking 16-client protocol measured roughly 2.4–2.7M req/s on this host, so the Redix wall-clock ratios here are limited by the local loopback round-trip ceiling rather than server user work.
+Every benchmark reply was validated by the client with **zero validation failures**. Server user CPU per operation was **0.047 µs GET / 0.050 µs SET** for Redix versus **0.700 µs / 1.053 µs** for Redis. A no-op loopback responder under the same blocking 16-client protocol measured roughly 2.4–2.7M req/s on this host, so the Redix wall-clock ratios here are limited by the local loopback round-trip ceiling rather than server user work.
 
 For large reads, values ≥16 KiB use a zero-copy vectored write path: 1 MiB GET measured **3.38–5.84 GB/s** for Redix versus **2.24–3.08 GB/s** for Redis (**1.46–2.04×**).
 

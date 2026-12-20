@@ -1,0 +1,150 @@
+{
+  "metadata": {
+    "date_utc": "2026-12-20T19:55:00Z",
+    "date_local": "2026-12-20T21:55:00+0200",
+    "hostname": "Hazems-MacBook-Pro.local",
+    "platform": "macOS-15.7.5-x86_64-i386-64bit",
+    "uname": "Darwin Hazems-MacBook-Pro.local 24.6.0 Darwin Kernel Version 24.6.0: Fri Feb 27 19:33:24 PST 2026; root:xnu-11417.140.69.709.8~1/RELEASE_X86_64 x86_64",
+    "macos_version": "15.7.5",
+    "cpu_brand": "Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz",
+    "physical_cpus": 8,
+    "logical_cpus": 16,
+    "memory_bytes": 17179869184,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+    "redis_server": "/usr/local/bin/redis-server",
+    "redis_version": "Redis server v=7.4.7 sha=4d1a341a:0 malloc=libc bits=64 build=92c195e3b301ee04",
+    "redix_version": "1.0.1",
+    "redix_binary": "target/release/rr-node",
+    "redix_sha256": "0120cfdb7e54e67b1b5b2bdd1c402f37514c8c6d0c23f23b71ddf662880489c7",
+    "source_git_commit": "b0bd1b779f6d6b5022ed150030e951b894e772fa",
+    "working_tree_dirty": true,
+    "source_diff_sha256": "7f68e4bc96a9e0bfb26acd6d9b6da7b57b7da7159158b0315855a44555315bc2",
+    "benchmark_client": {
+      "source": "tools/benchmark_client.c",
+      "sha256": "9c25fe8703b01e3874ccc924d07a4244029ae8d17d1eacacfde0592c833bdb29",
+      "compile": "cc -O3 -pthread -o .tmp/benchmark_client tools/benchmark_client.c",
+      "usage": "benchmark_client 127.0.0.1 PORT CLIENTS PIPELINE OPS MODE 1024"
+    },
+    "protocol": {
+      "value_bytes": 64,
+      "keyspace_keys": 1024,
+      "transport": "loopback TCP 127.0.0.1",
+      "redix_shards": 16,
+      "redix_clock": "legacy (default)",
+      "redix_persistence": "memory only",
+      "workloads": [
+        "get",
+        "set",
+        "mixed (80/20 GET/SET)"
+      ],
+      "configurations": [
+        "1c-P256 (1 client, pipeline 256)",
+        "16c-P16 (16 clients, pipeline 16)"
+      ],
+      "timed_ops_per_trial": 3000000,
+      "trials_per_configuration_workload": 5,
+      "trial_order": "alternating paired redis/redix order",
+      "validation": "every reply validated by C client; zero errors across all runs"
+    },
+    "host_load_at_benchmark_start": "5.86 6.41 5.69",
+    "raw_trial_rows_saved": false,
+    "notes": "Exact captured summary output preserved in 2026-12-20-redis-vs-redix.txt; Redis launched with --bind 127.0.0.1 --port PORT --dir TMP --save '' --appendonly no; Redix with --port PORT --shards 16; both preloaded with 1024 keys via MSET."
+  },
+  "results": {
+    "1c-P256": {
+      "get": {
+        "redis": {
+          "median_rps": 1201932,
+          "server_user_us_per_op": 0.7,
+          "server_sys_us_per_op": 0.05
+        },
+        "redix": {
+          "median_rps": 6176614,
+          "server_user_us_per_op": 0.047,
+          "server_sys_us_per_op": 0.037
+        },
+        "redix_over_redis_ratio": 5.14,
+        "delta_median_pct": 413.89,
+        "delta_paired_median_pct": 435.22
+      },
+      "set": {
+        "redis": {
+          "median_rps": 840045,
+          "server_user_us_per_op": 1.053,
+          "server_sys_us_per_op": 0.06
+        },
+        "redix": {
+          "median_rps": 6489405,
+          "server_user_us_per_op": 0.05,
+          "server_sys_us_per_op": 0.033
+        },
+        "redix_over_redis_ratio": 7.73,
+        "delta_median_pct": 672.51,
+        "delta_paired_median_pct": 688.56
+      },
+      "mixed": {
+        "redis": {
+          "median_rps": 871841,
+          "server_user_us_per_op": 0.947,
+          "server_sys_us_per_op": 0.063
+        },
+        "redix": {
+          "median_rps": 4694740,
+          "server_user_us_per_op": 0.063,
+          "server_sys_us_per_op": 0.043
+        },
+        "redix_over_redis_ratio": 5.38,
+        "delta_median_pct": 438.49,
+        "delta_paired_median_pct": 438.98
+      }
+    },
+    "16c-P16": {
+      "get": {
+        "redis": {
+          "median_rps": 687126,
+          "server_user_us_per_op": 0.99,
+          "server_sys_us_per_op": 0.447
+        },
+        "redix": {
+          "median_rps": 2478180,
+          "server_user_us_per_op": 0.193,
+          "server_sys_us_per_op": 0.727
+        },
+        "redix_over_redis_ratio": 3.61,
+        "delta_median_pct": 260.66,
+        "delta_paired_median_pct": 260.79
+      },
+      "set": {
+        "redis": {
+          "median_rps": 565433,
+          "server_user_us_per_op": 1.347,
+          "server_sys_us_per_op": 0.42
+        },
+        "redix": {
+          "median_rps": 2639778,
+          "server_user_us_per_op": 0.207,
+          "server_sys_us_per_op": 0.627
+        },
+        "redix_over_redis_ratio": 4.67,
+        "delta_median_pct": 366.86,
+        "delta_paired_median_pct": 371.07
+      },
+      "mixed": {
+        "redis": {
+          "median_rps": 640039,
+          "server_user_us_per_op": 1.1,
+          "server_sys_us_per_op": 0.463
+        },
+        "redix": {
+          "median_rps": 2448692,
+          "server_user_us_per_op": 0.21,
+          "server_sys_us_per_op": 0.727
+        },
+        "redix_over_redis_ratio": 3.83,
+        "delta_median_pct": 282.58,
+        "delta_paired_median_pct": 285.65
+      }
+    }
+  }
+}
