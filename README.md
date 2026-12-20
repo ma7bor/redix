@@ -40,7 +40,7 @@
 <p align="center"><strong>A Redis-compatible in-memory data server, written in Rust,<br>for workloads where every write and every millisecond counts.</strong></p>
 
 <p align="center">
-  <img src="docs/assets/repo/pillars.svg" alt="Drop-in: your Redis clients and redis-cli work unchanged. Faster: up to 4.77x Redis SET throughput and up to 2.04x faster 1 MiB reads. Safer: no lost writes, no early expiry, fenced locks. One binary: server, replica, cluster node, or Sentinel." width="100%">
+  <img src="docs/assets/repo/pillars.svg" alt="Drop-in: your Redis clients and redis-cli work unchanged. Faster: up to 7.73x Redis SET throughput and up to 2.04x faster 1 MiB reads. Safer: no lost writes, no early expiry, fenced locks. One binary: server, replica, cluster node, or Sentinel." width="100%">
 </p>
 
 <h3 align="center" style="padding: 12px">What only Redix gives you</h3>

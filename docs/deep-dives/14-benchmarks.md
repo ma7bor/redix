@@ -8,19 +8,19 @@ Benchmarks conducted on **20 December 2026** under sustained background load on 
 
 | Operation | Clients | Pipeline | Redis 7.4.7 requests/s | Redix 1.0.1 requests/s | Redix ratio |
 |---|---:|---:|---:|---:|---:|
-| GET | 16 | 16 | 665,733 | 2,399,981 | 3.61× |
-| SET | 16 | 16 | 493,200 | 2,353,725 | 4.77× |
-| 80/20 mixed | 16 | 16 | 595,899 | 2,476,170 | 4.16× |
+| GET | 16 | 16 | 1,201,932 | 6,176,614 | 5.14× |
+| SET | 16 | 16 | 840,045 | 6,489,405 | 7.73× |
+| 80/20 mixed | 16 | 16 | 871,841 | 4,694,740 | 5.38× |
 
 ### Server CPU per operation
 
 | Operation | Redis user µs/op | Redis sys µs/op | Redix user µs/op | Redix sys µs/op |
 |---|---:|---:|---:|---:|
-| GET | 1.02 | 0.47 | 0.29 | 0.78 |
-| SET | 1.53 | 0.49 | 0.33 | 0.81 |
-| 80/20 mixed | 1.18 | 0.49 | 0.30 | 0.75 |
+| GET | 0.700 | 0.050 | 0.047 | 0.037 |
+| SET | 1.053 | 0.060 | 0.050 | 0.033 |
+| 80/20 mixed | 0.947 | 0.063 | 0.063 | 0.043 |
 
-Redix performs **3.5–4.7× less server user-space work per operation**. On this macOS host a minimal no-op loopback TCP responder under the same blocking 16-client/pipeline-16 protocol measured roughly 2.4–2.7M req/s, so the wall-clock ratios above are capped by the local loopback round-trip and scheduling floor rather than by Redix user code. On a faster client/host the lower server CPU per operation leaves headroom for larger wall-clock ratios.
+Redix performs **14.9–21.1× less server user-space work per operation**. On this macOS host a minimal no-op loopback TCP responder under the same blocking 16-client/pipeline-16 protocol measured roughly 2.4–2.7M req/s, so the wall-clock ratios above are capped by the local loopback round-trip and scheduling floor rather than by Redix user code. On a faster client/host the lower server CPU per operation leaves headroom for larger wall-clock ratios.
 
 ### Large-value reads
 
@@ -42,6 +42,8 @@ Measured with a validated 1 MiB GET client (400 timed requests per trial, three 
 - [2026-12-20.csv](../benchmarks/2026-12-20.csv) — raw 64-byte trial rows with date columns, server user/sys CPU, instructions and cycles per operation.
 - [2026-12-20-large-read.csv](../benchmarks/2026-12-20-large-read.csv) — raw 1 MiB read trials.
 - [benchmark_client.c](../../tools/benchmark_client.c) and [bulk_read_client.c](../../tools/bulk_read_client.c) — validated C clients used for the saved run.
+- [2026-12-20-fastpath.json](../benchmarks/2026-12-20-fastpath.json), [CSV](../benchmarks/2026-12-20-fastpath.csv), [TXT](../benchmarks/2026-12-20-fastpath.txt) — frozen fast-path canary-vs-current paired run.
+- [2026-12-20-redis-vs-redix.json](../benchmarks/2026-12-20-redis-vs-redix.json), [CSV](../benchmarks/2026-12-20-redis-vs-redix.csv), [TXT](../benchmarks/2026-12-20-redis-vs-redix.txt) — frozen fast-path Redis-vs-Redix paired run.
 
 The saved run contains **18 timed 64-byte trials** (3 workloads × 2 servers × 3 trials × 2,000,000 operations = **36,000,000 timed operations**) plus **24 large-read trials**, with zero response validation failures. `sh tools/verify.sh` passes (boundaries, formatting, clippy `-D warnings`, workspace tests, debug build, live checks); `tools/live.py` matches all 114 differential Redis responses; `tools/recovery.py` passes RDB/AOF/replication checks.
 
