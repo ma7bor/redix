@@ -23,7 +23,7 @@
 <p align="center">
   <a href="https://www.rust-lang.org/"><img alt="Rust 2024" src="https://img.shields.io/badge/Rust-2024-orange?style=flat-square&logo=rust&logoColor=white"></a>
   <a href="https://github.com/DrHazemAli/redix/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/badge/Checks-PASS-brightgreen?logo=github&logoColor=white"></a>
-  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square"></a>
+  <a href="LICENSE"><img alt="Redix Sustainable Use License 1.0" src="https://img.shields.io/badge/license-RSU%201.0-blue?style=flat-square"></a>
   <img alt="Redis-compatible" src="https://img.shields.io/badge/Redis--compatible-RESP2%20%7C%20RESP3-ff2bd6?style=flat-square">
   <img alt="TrueTime" src="https://img.shields.io/badge/Clock-Bounded%20uncertainty-9dff00?style=flat-square">
 </p>
@@ -159,7 +159,7 @@ The checks cover formatting, clippy, workspace tests, crate boundaries, protocol
 
 Contributions are welcome. Good places to start are command coverage against Redis, client library compatibility tests, and the docs. If Redix is useful to you, [star the repository](https://github.com/DrHazemAli/redix) so more engineers find it, and share it with the people who run Redis in production.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [LICENSE](LICENSE). Redix is MIT licensed. Copyright (c) 2026 DrHazem Ali.
+See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [LICENSE](LICENSE). Redix is licensed under the Redix Sustainable Use License 1.0 (`LicenseRef-Redix-Sustainable-Use-1.0`). Copyright © 2026 DrHazem Ali.
 
 ---
 

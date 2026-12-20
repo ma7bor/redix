@@ -1,21 +1,65 @@
-MIT License
+# Redix Sustainable Use License 1.0
 
-Copyright (c) 2026 DrHazem Ali
+Copyright © 2026 DrHazem Ali  
+SPDX-License-Identifier: LicenseRef-Redix-Sustainable-Use-1.0
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+## 1. Scope
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+“Redix” means the source code, binaries and documentation released under this license, including those materials as incorporated into modified versions. “Licensor” means each rights holder offering its material under this license. “You” means the person or organization exercising these rights. If you act for an organization, its eligibility governs that use, even when you use a personal account or device.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+By exercising rights that require permission under this license, you accept its terms. This license does not limit rights you have under applicable law or a separate license. Components identified as separately licensed remain subject to their own terms. Earlier releases remain available to their recipients under the terms on which they received them.
+
+## 2. Eligibility
+
+You may use Redix for your own personal, noncommercial purposes, including study, experimentation and independent research.
+
+For any business or organizational use, including use by a sole proprietor, you qualify only while your group meets **both** conditions below.
+
+- It employs fewer than 250 people worldwide.
+- Its annual gross revenue is less than USD 10,000,000.
+
+Your group includes you and all entities that directly or indirectly control you, that you control, or that share a controlling entity with you. Control means holding a majority of voting rights or having the power to direct management by ownership, contract or otherwise.
+
+Count current full-time and part-time employees individually, once per person. Use consolidated worldwide gross revenue for the most recently completed fiscal year, excluding transactions within the group. For a group without a completed fiscal year, use revenue since formation. Convert foreign revenue at the average exchange rate for the measurement period published by the relevant central bank or another consistently applied, publicly available financial source.
+
+A group meeting or exceeding **either** threshold is an Enterprise. An Enterprise must obtain a separate written license before using Redix, including for internal use, testing or self-hosting. If you cease to qualify, you must obtain that license or stop the affected use when eligibility ends.
+
+## 3. Community rights
+
+Subject to these terms, each Licensor grants you a worldwide, royalty-free, nonexclusive, nontransferable copyright license to copy, install, run, study, modify and self-host Redix for the purposes allowed here. You may create derivative works and distribute copies only as permitted below. You may not sublicense these rights.
+
+Eligible organizations may use Redix for internal operations, development, research and production, including as a backend for commercial applications. You may run Redix on your own hardware or rented infrastructure under your control. Employees and contractors may operate it on your behalf solely for your permitted use and under your direction. You are responsible for their compliance. This permission does not authorize a contractor to sell managed Redix services.
+
+You may charge for an application that uses Redix internally if customers receive the application's own functionality without receiving a copy of Redix or general-purpose access to its database capabilities. For example, an online store may use Redix to manage shopping carts without displaying Redix branding to shoppers.
+
+## 4. Hosting and commercial agreements
+
+You must have a separate written commercial agreement with the Licensor authorized to grant the relevant rights before offering third parties paid access to Redix as a hosted or managed database, regardless of your size. This includes dedicated instances, shared clusters and services that expose substantially equivalent database operations through a proxy, API or control panel. Payment includes bundled charges, subscriptions, usage fees and other compensation, whether direct or indirect.
+
+An application that lets customers provision a database, connect their own clients or run arbitrary database commands is providing database access. Calling the service an application or bundling it with another product does not change that result.
+
+You may provide unpaid third-party database access only for a genuinely noncommercial purpose, subject to all other terms. Free tiers and trials of commercial database services require a commercial agreement.
+
+An Enterprise license alone does not authorize third-party hosting. A hosting agreement alone does not authorize white-labeling or commercial redistribution. A separate signed agreement governs only the uses it expressly covers.
+
+## 5. Product identity and redistribution
+
+You may not white-label Redix. You may not replace or conceal its product identity, present it as another database, or market a modified version as your own database product. This applies whether or not you charge a fee. You may identify your own modifications and brand an independent application that uses Redix as allowed in Section 3.
+
+You may share unmodified or modified copies, including public forks and contributions, only free of charge for noncommercial purposes. Include this license, preserve all copyright, license and attribution notices, and prominently identify any modifications and their dates. Recipients obtain their rights directly from the relevant Licensors under these terms.
+
+You may not sell, rent, license for a fee or otherwise commercially redistribute Redix, including by bundling a copy in a paid product, appliance, container image or software distribution. Retaining attribution does not make commercial redistribution permissible.
+
+No trademark rights are granted beyond identifying Redix truthfully as required here. You may not imply endorsement, sponsorship or official status without written permission.
+
+## 6. Ownership and termination
+
+Each rights holder retains ownership of its material. All rights not expressly granted are reserved. This license imposes no obligation to provide maintenance, updates or support.
+
+Your rights terminate automatically upon violation. You must stop unauthorized activity immediately. For a first violation, rights are reinstated prospectively if you fully remedy it within 30 days after you discover it or receive written notice, whichever occurs first. Reinstatement requires current eligibility and does not authorize prior violations. Any later violation requires written reinstatement. Termination does not affect compliant recipients' independent rights. Sections 6 and 7 survive termination.
+
+## 7. Warranty and liability
+
+To the fullest extent permitted by law, Redix is provided “as is” and “as available,” without express or implied warranties, including warranties of merchantability, fitness for a particular purpose, title and noninfringement.
+
+To the fullest extent permitted by law, no Licensor or contributor is liable for damages arising from this license or the use of or inability to use Redix, including loss of data, profits or revenue, business interruption or the cost of substitute services, even if advised of the possibility of such damages. Nothing in this license excludes liability that applicable law does not allow the parties to exclude.
