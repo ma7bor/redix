@@ -7,6 +7,7 @@ mod memory;
 mod overlay;
 mod pubsub;
 mod recovery;
+mod run;
 mod script;
 mod wait;
 pub use acl::Acl;
@@ -21,7 +22,7 @@ use rr_persistence::FileJournal;
 use rr_transactions::{Installation as Production, Installation};
 pub use script::ScriptHub;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io,
     path::Path,
     sync::{Arc, RwLock, RwLockWriteGuard},
@@ -41,6 +42,7 @@ fn owner_parts(db: u8, key: &[u8], n: usize) -> usize {
 fn owner(id: &Id, n: usize) -> usize {
     owner_parts(id.0, &id.1, n)
 }
+type KeyspaceHook = (fn(u8, &[u8], &str), fn() -> bool);
 pub struct Engine {
     shards: Vec<Arc<RwLock<Store>>>,
     journal: Option<FileJournal>,
@@ -63,6 +65,8 @@ pub struct Engine {
     used: std::sync::atomic::AtomicU64,
     fast_blocked: std::sync::atomic::AtomicU8,
     fast_modules: std::sync::atomic::AtomicBool,
+    lua_time_limit_ms: std::sync::atomic::AtomicU64,
+    keyspace_hook: std::sync::OnceLock<KeyspaceHook>,
     access: std::sync::Mutex<memory::AccessState>,
 }
 pub struct Connection {
@@ -127,6 +131,8 @@ impl Engine {
             used: std::sync::atomic::AtomicU64::new(0),
             fast_blocked: std::sync::atomic::AtomicU8::new(fast_bits),
             fast_modules: std::sync::atomic::AtomicBool::new(false),
+            lua_time_limit_ms: std::sync::atomic::AtomicU64::new(5000),
+            keyspace_hook: std::sync::OnceLock::new(),
             access: std::sync::Mutex::new(memory::AccessState::default()),
         }))
     }
@@ -151,6 +157,17 @@ impl Engine {
     }
     pub fn aof_enabled(&self) -> bool {
         self.aof
+    }
+    pub fn set_lua_time_limit(&self, ms: u64) {
+        self.lua_time_limit_ms
+            .store(ms, std::sync::atomic::Ordering::Release);
+    }
+    pub fn set_keyspace_hook(&self, hook: fn(u8, &[u8], &str), active: fn() -> bool) {
+        let _ = self.keyspace_hook.set((hook, active));
+    }
+    pub fn lua_time_limit(&self) -> u64 {
+        self.lua_time_limit_ms
+            .load(std::sync::atomic::Ordering::Acquire)
     }
     pub fn set_compat(&self, compat: rr_kernel::RedisCompat) {
         self.compat
@@ -245,121 +262,15 @@ impl Engine {
     pub fn replication_offset(&self) -> u64 {
         self.feed.offset()
     }
-    pub fn run_with(
-        &self,
-        user: &str,
-        db: u8,
-        f: impl FnOnce(&mut dyn rr_commands::Dataset, i64) -> Reply,
-    ) -> Reply {
-        let n = self.shards.len();
-        let clock_view = self.clock_view();
-        if clock_view.bounded && !clock_view.trusted && !clock_view.loading {
-            return Reply::Error(rr_kernel::ClockError::Untrusted(clock_view.state).to_string());
-        }
-        let mut guards: BTreeMap<usize, RwLockWriteGuard<'_, Store>> = BTreeMap::new();
-        for (i, shard) in self.shards.iter().enumerate() {
-            guards.insert(i, shard.write().unwrap());
-        }
-        let t = clock_view.now();
-        if clock_view.trusted {
-            for guard in guards.values_mut() {
-                let removed = guard.sweep(t);
-                self.account_swept(removed);
-            }
-        }
-        let (reply, changes) = {
-            let mut view = Overlay {
-                db,
-                now: t,
-                now_latest: clock_view.latest(),
-                bounded: clock_view.bounded,
-                clock_trusted: clock_view.trusted,
-                clock_state: clock_view.state,
-                loading: clock_view.loading,
-                base: Base::Reserved(&guards, n),
-                changes: Changes::new(),
-                writes: 0,
-                engine: self,
-                repl_woff: self.feed.offset(),
-                aof_woff: self.journal.as_ref().map_or(0, |j| j.written()),
-                user: user.to_string(),
-                acl_prechecked: false,
-            };
-            let reply = f(&mut view, t);
-            (reply, view.changes)
-        };
-        if changes.is_empty() {
-            return reply;
-        }
-        if let Err(e) = self.commit_gate() {
-            return e;
-        }
-        let frame: Option<Arc<[u8]>> = if self.feed.active() || (self.aof && self.journal.is_some())
-        {
-            Some(Arc::from(rr_persistence::aof::encode(&changes)))
-        } else {
-            None
-        };
-        let submission = if let Some(j) = &self.journal {
-            let submitted = if self.aof {
-                j.submit_raw(frame.clone().expect("AOF frame"))
-            } else {
-                j.submit(&changes)
-            };
-            match submitted {
-                Ok(s) => Some(s),
-                Err(_) => return Reply::err("MISCONF journal admission failed"),
-            }
-        } else {
-            None
-        };
-        if self.feed.active() {
-            self.feed.publish(frame.expect("replication frame"));
-        }
-        let mut groups = BTreeMap::<usize, Changes>::new();
-        for (k, v) in changes {
-            groups.entry(owner(&k, n)).or_default().insert(k, v);
-        }
-        let id = TxId {
-            epoch: 0,
-            serial: 1,
-            home: Owner(0),
-        };
-        let participants: Vec<Owner> = (0..n).map(|i| Owner(i as u16)).collect();
-        let mut install = Production::new(id, &participants).unwrap();
-        for (&i, batch) in &mut groups {
-            if let Some(guard) = guards.get_mut(&i) {
-                if clock_view.trusted {
-                    let removed = guard.sweep(t);
-                    self.account_swept(removed);
-                }
-                for (k, v) in batch.drain() {
-                    if self.memory_enabled() {
-                        self.account_replace(&k, guard.raw_get(&k), v.as_ref());
-                    }
-                    guard.replace(k, v);
-                }
-            }
-            install.installed(id, Owner(i as u16)).unwrap();
-        }
-        for i in 0..n {
-            if !groups.contains_key(&i) {
-                install.installed(id, Owner(i as u16)).unwrap();
-            }
-        }
-        let permit = install.finish().unwrap();
-        assert_eq!(permit.transaction(), id);
-        drop(guards);
-        if let Some(submission) = submission
-            && submission.ack.recv().is_err()
-        {
-            std::process::abort()
-        }
-        self.notify_change();
-        reply
-    }
+
     pub fn publish_local(&self, channel: &[u8], message: &[u8]) -> i64 {
         self.pubsub.publish(channel, message)
+    }
+    #[inline(always)]
+    pub(crate) fn notify_change_fast(&self) {
+        if self.blockers.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            self.notify_change();
+        }
     }
     fn notify_change(&self) {
         if self.blockers.load(std::sync::atomic::Ordering::Acquire) == 0 {
@@ -514,6 +425,9 @@ impl Connection {
             base: Base::Local(store),
             changes: Changes::new(),
             writes: 0,
+            current_prop: 3,
+            write_props: HashMap::new(),
+            script_cmd: String::new(),
             engine: &self.engine,
             repl_woff: self.repl_woff,
             aof_woff: self.aof_woff,
@@ -609,6 +523,10 @@ impl Connection {
             && let Some(key) = ops[0].single_key()
             && self.engine.journal.is_none()
             && !self.engine.memory_enabled()
+            && !self
+                .engine
+                .fast_modules
+                .load(std::sync::atomic::Ordering::Relaxed)
         {
             let clock_view = self.engine.clock_view();
             if !(self.engine.clock.commit_wait_enabled() && !clock_view.loading) {
@@ -671,10 +589,13 @@ impl Connection {
             return Reply::Abort;
         }
         let needs_user = !acl_prechecked
-            || ops
-                .iter()
-                .any(|op| matches!(op.name.as_str(), "EVAL" | "EVALSHA" | "FCALL" | "FCALL_RO"));
-        let (reply, changes) = {
+            || ops.iter().any(|op| {
+                matches!(
+                    op.name.as_str(),
+                    "EVAL" | "EVAL_RO" | "EVALSHA" | "EVALSHA_RO" | "FCALL" | "FCALL_RO"
+                )
+            });
+        let (reply, changes, write_props) = {
             let mut view = Overlay {
                 db,
                 now: t,
@@ -686,6 +607,9 @@ impl Connection {
                 base: Base::Reserved(&guards, n),
                 changes: Changes::new(),
                 writes: 0,
+                current_prop: 3,
+                write_props: HashMap::new(),
+                script_cmd: String::new(),
                 engine: &engine,
                 repl_woff: self.repl_woff,
                 aof_woff: self.aof_woff,
@@ -704,29 +628,61 @@ impl Connection {
             } else {
                 view.apply(&ops[0])
             };
-            (reply, view.changes)
+            (reply, view.changes, view.write_props)
         };
         if changes.is_empty() {
             return reply;
         }
+        let keyspace_hook = engine.keyspace_hook.get().filter(|(_, active)| active());
+        let (notify_event, notify_keys) = if keyspace_hook.is_some() {
+            (
+                ops.last()
+                    .map(|op| op.name.to_ascii_lowercase())
+                    .unwrap_or_default(),
+                changes.keys().cloned().collect::<Vec<_>>(),
+            )
+        } else {
+            (String::new(), Vec::new())
+        };
         if let Err(e) = engine.commit_gate() {
             return e;
         }
-        let frame: Option<Arc<[u8]>> =
-            if engine.feed.active() || (engine.aof && engine.journal.is_some()) {
-                Some(Arc::from(rr_persistence::aof::encode(&changes)))
+        let all_prop = write_props.values().all(|f| *f == 3);
+        let filter_prop = |mask: u8| -> Option<Changes> {
+            if all_prop {
+                None
+            } else {
+                Some(
+                    changes
+                        .iter()
+                        .filter(|(k, _)| write_props.get(*k).copied().unwrap_or(3) & mask != 0)
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                )
+            }
+        };
+        let aof_filtered = filter_prop(1);
+        let repl_filtered = filter_prop(2);
+        let aof_changes = aof_filtered.as_ref().unwrap_or(&changes);
+        let repl_changes = repl_filtered.as_ref().unwrap_or(&changes);
+        let aof_frame: Option<Arc<[u8]>> =
+            if engine.aof && engine.journal.is_some() && !aof_changes.is_empty() {
+                Some(Arc::from(rr_persistence::aof::encode(aof_changes)))
             } else {
                 None
             };
         let submission = if let Some(j) = &engine.journal {
             let submitted = if engine.aof {
-                j.submit_raw(frame.clone().expect("AOF frame"))
+                aof_frame.clone().map(|frame| j.submit_raw(frame))
+            } else if aof_changes.is_empty() {
+                None
             } else {
-                j.submit(&changes)
+                Some(j.submit(aof_changes))
             };
             match submitted {
-                Ok(s) => Some(s),
-                Err(_) => return Reply::err("MISCONF journal admission failed"),
+                Some(Ok(s)) => Some(s),
+                Some(Err(_)) => return Reply::err("MISCONF journal admission failed"),
+                None => None,
             }
         } else {
             None
@@ -737,8 +693,9 @@ impl Connection {
             None
         };
         let mut published = None;
-        if engine.feed.active() {
-            engine.feed.publish(frame.expect("replication frame"));
+        if engine.feed.active() && !repl_changes.is_empty() {
+            let frame = rr_persistence::aof::encode(repl_changes);
+            engine.feed.publish(frame);
             published = Some(engine.feed.offset());
         }
         let mut groups = BTreeMap::<usize, Changes>::new();
@@ -787,6 +744,13 @@ impl Connection {
         }
         if had_changes {
             engine.notify_change();
+        }
+        if let Some((hook, _)) = keyspace_hook
+            && !notify_event.is_empty()
+        {
+            for (db, key) in &notify_keys {
+                hook(*db, key, &notify_event);
+            }
         }
         reply
     }

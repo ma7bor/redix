@@ -1,22 +1,7 @@
 //! Borrowed fast paths for plain GET and unconditional SET.
 use super::*;
 
-pub struct SharedBulk {
-    entry: Arc<Entry>,
-}
-impl SharedBulk {
-    pub fn bytes(&self) -> &[u8] {
-        match &self.entry.data {
-            rr_keyspace::Data::String(value) => value,
-            _ => &[],
-        }
-    }
-}
-impl AsRef<[u8]> for SharedBulk {
-    fn as_ref(&self) -> &[u8] {
-        self.bytes()
-    }
-}
+pub type SharedBulk = Entry;
 pub enum FastRead<'a> {
     Missing,
     String(&'a [u8]),
@@ -79,6 +64,7 @@ impl Connection {
     /// Borrowed, allocation-free read path for plain GET on the legacy
     /// in-memory configuration. Returns `None` without invoking `f` when the
     /// full overlay path is required (bounded clocks, loading).
+    #[inline(always)]
     pub fn try_fast_get<R>(
         &self,
         db: u8,
@@ -97,26 +83,23 @@ impl Connection {
         let hash = rr_kernel::key_hash(db, key);
         let shard = owner_hash(hash, self.engine.shards.len());
         let guard = self.engine.shards[shard].read().unwrap();
-        let result = match guard.lookup_hashed(db, key, hash) {
+        let result = match guard.lookup_handle_hashed(db, key, hash) {
             None => FastRead::Missing,
-            Some(entry) => {
+            Some(handle) => {
+                let entry = handle.entry();
                 if entry
                     .deadline
                     .is_some_and(|deadline| deadline < self.engine.clock_view().now())
                 {
                     FastRead::Missing
+                } else if matches!(
+                    &entry.data,
+                    rr_keyspace::Data::String(value)
+                        if value.len() >= rr_kernel::SHARED_REPLY_MIN
+                ) {
+                    FastRead::SharedString(handle.into_shared())
                 } else {
                     match &entry.data {
-                        rr_keyspace::Data::String(value)
-                            if value.len() >= rr_kernel::SHARED_REPLY_MIN =>
-                        {
-                            match guard.shared_hashed(db, key, hash) {
-                                Some(entry) => {
-                                    FastRead::SharedString(Arc::new(SharedBulk { entry }))
-                                }
-                                None => FastRead::Missing,
-                            }
-                        }
                         rr_keyspace::Data::String(value) => FastRead::String(value),
                         _ => FastRead::WrongType,
                     }
@@ -128,7 +111,7 @@ impl Connection {
     /// Borrowed single-key overwrite for unconditional plain SET. Returns
     /// `false` without touching state when the full reserved/journal path is
     /// required.
-    #[inline]
+    #[inline(always)]
     pub fn fast_set_string(&mut self, db: u8, key: &[u8], value: &[u8]) -> bool {
         let engine = &self.engine;
         if engine
@@ -144,7 +127,7 @@ impl Connection {
         let mut guard = engine.shards[shard].write().unwrap();
         guard.replace_string_hashed(db, key, value, hash);
         drop(guard);
-        engine.notify_change();
+        engine.notify_change_fast();
         true
     }
 }

@@ -119,6 +119,21 @@ impl Entry {
     }
 }
 pub struct Watch(Arc<AtomicBool>, Option<i64>);
+impl Entry {
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        match &self.data {
+            Data::String(value) => value,
+            _ => &[],
+        }
+    }
+}
+impl AsRef<[u8]> for Entry {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.bytes()
+    }
+}
 impl Watch {
     pub fn dirty(&self, now: i64) -> bool {
         self.0.load(Ordering::Acquire) || self.1.is_some_and(|d| d < now)
@@ -126,13 +141,18 @@ impl Watch {
 }
 #[derive(Default)]
 pub struct Store {
-    values: Image,
+    values: Page,
     watches: HashMap<Id, Weak<AtomicBool>>,
     deadlines: BTreeSet<(i64, Id)>,
 }
 impl Store {
     pub fn image(&self) -> Image {
-        self.values.clone()
+        Image {
+            table: Arc::new(self.values.clone()),
+        }
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&Id, &Entry)> {
+        self.values.iter()
     }
     pub fn watch(&mut self, k: Id, t: i64) -> Watch {
         let deadline = self.get(&k, t).and_then(|x| x.deadline);
@@ -153,8 +173,8 @@ impl Store {
                 break;
             }
             let hash = rr_kernel::key_hash(k.0, &k.1);
-            if let Some(entry) = Arc::make_mut(&mut self.values.table).remove_owned(&k, hash) {
-                removed = removed.saturating_add(entry_bytes(&k.1, &entry) as u64);
+            if let Some(entry) = self.values.remove_owned(&k, hash) {
+                removed = removed.saturating_add(entry_bytes(&k.1, entry.as_ref()) as u64);
             }
         }
         removed
@@ -185,19 +205,22 @@ impl Store {
         let hash = rr_kernel::key_hash(db, key);
         self.lookup_hashed(db, key, hash)
     }
-    #[inline]
+    #[inline(always)]
     pub fn lookup_hashed(&self, db: u8, key: &[u8], hash: u64) -> Option<&Entry> {
-        self.values
-            .table
-            .get_borrowed(db, key, hash)
-            .map(Arc::as_ref)
+        self.values.get_borrowed(db, key, hash)
     }
     pub fn get_hashed(&self, db: u8, key: &[u8], hash: u64, t: i64) -> Option<&Entry> {
         self.lookup_hashed(db, key, hash).filter(|x| x.alive(t))
     }
     #[inline]
     pub fn shared_hashed(&self, db: u8, key: &[u8], hash: u64) -> Option<Arc<Entry>> {
-        self.values.table.get_borrowed(db, key, hash).cloned()
+        self.values
+            .lookup_handle(db, key, hash)
+            .map(EntryLookup::into_shared)
+    }
+    #[inline(always)]
+    pub fn lookup_handle_hashed(&self, db: u8, key: &[u8], hash: u64) -> Option<EntryLookup<'_>> {
+        self.values.lookup_handle(db, key, hash)
     }
     pub fn has_deadlines(&self) -> bool {
         self.values
@@ -214,19 +237,18 @@ impl Store {
             a.store(true, Ordering::Release)
         }
         let hash = rr_kernel::key_hash(k.0, &k.1);
-        let page = Arc::make_mut(&mut self.values.table);
         match v {
             Some(x) => {
                 let new_deadline = x.deadline;
-                if let Some(pos) = page.find(k.0, &k.1, hash) {
-                    let slot = page.slot_mut(pos);
-                    if let Some(d) = slot.entry.deadline {
+                if let Some(pos) = self.values.find(k.0, &k.1, hash) {
+                    let slot = self.values.slot_mut(pos);
+                    if let Some(d) = slot.entry.as_ref().deadline {
                         self.deadlines.remove(&(d, k.clone()));
                     }
-                    if let Some(e) = Arc::get_mut(&mut slot.entry) {
+                    if let Some(e) = slot.entry.get_mut() {
                         *e = x;
                     } else {
-                        slot.entry = Arc::new(x);
+                        slot.entry = EntryRef::new(x);
                     }
                     if let Some(d) = new_deadline {
                         self.deadlines.insert((d, k));
@@ -235,40 +257,61 @@ impl Store {
                     if let Some(d) = new_deadline {
                         self.deadlines.insert((d, k.clone()));
                     }
-                    page.insert_new_owned(k, Arc::new(x), hash);
+                    self.values.insert_new_owned(k, EntryRef::new(x), hash);
                 }
             }
             None => {
-                if let Some(old) = page.remove_owned(&k, hash)
-                    && let Some(d) = old.deadline
+                if let Some(old) = self.values.remove_owned(&k, hash)
+                    && let Some(d) = old.as_ref().deadline
                 {
                     self.deadlines.remove(&(d, k));
                 }
             }
         }
     }
-    #[inline(never)]
+    #[inline(always)]
+    fn overwrite_string(existing: &mut Bytes, value: &[u8]) {
+        existing.clear();
+        existing.reserve(value.len());
+        rr_kernel::extend_bytes(existing, value);
+    }
+    #[inline(always)]
     pub fn replace_string_hashed(&mut self, db: u8, key: &[u8], value: &[u8], hash: u64) {
+        if self.watches.is_empty()
+            && value.len() < rr_kernel::SHARED_REPLY_MIN
+            && let Some(pos) = self.values.find(db, key, hash)
+            && let Some(entry) = self.values.slot_mut(pos).entry.get_mut()
+            && entry.deadline.is_none()
+            && entry.field_ttls.is_empty()
+            && entry.attrs.is_empty()
+            && let Data::String(existing) = &mut entry.data
+        {
+            Self::overwrite_string(existing, value);
+            return;
+        }
+        self.replace_string_hashed_slow(db, key, value, hash);
+    }
+    #[cold]
+    #[inline(never)]
+    fn replace_string_hashed_slow(&mut self, db: u8, key: &[u8], value: &[u8], hash: u64) {
         if !self.watches.is_empty() {
             let owned = (db, key.to_vec());
             if let Some(a) = self.watches.remove(&owned).and_then(|w| w.upgrade()) {
                 a.store(true, Ordering::Release);
             }
         }
-        let page = Arc::make_mut(&mut self.values.table);
-        if let Some(pos) = page.find(db, key, hash) {
-            let slot = page.slot_mut(pos);
-            let old_deadline = slot.entry.deadline;
+        if let Some(pos) = self.values.find(db, key, hash) {
+            let slot = self.values.slot_mut(pos);
+            let old_deadline = slot.entry.as_ref().deadline;
             let old_key_deadline = old_deadline.map(|_| slot.key.clone());
-            if let Some(entry) = Arc::get_mut(&mut slot.entry)
+            if value.len() < rr_kernel::SHARED_REPLY_MIN
+                && let Some(entry) = slot.entry.get_mut()
                 && let Data::String(existing) = &mut entry.data
             {
                 if let (Some(d), Some(k)) = (old_deadline, old_key_deadline) {
                     self.deadlines.remove(&(d, k));
                 }
-                existing.clear();
-                existing.reserve(value.len());
-                rr_kernel::extend_bytes(existing, value);
+                Self::overwrite_string(existing, value);
                 entry.deadline = None;
                 if !entry.field_ttls.is_empty() {
                     entry.field_ttls.clear();
@@ -283,13 +326,13 @@ impl Store {
             }
             let mut data = Vec::with_capacity(value.len());
             rr_kernel::extend_bytes(&mut data, value);
-            slot.entry = Arc::new(Entry::new(Data::String(data)));
+            slot.entry = EntryRef::new(Entry::new(Data::String(data)));
         } else {
             let mut data = Vec::with_capacity(value.len());
             rr_kernel::extend_bytes(&mut data, value);
-            page.insert_new_owned(
+            self.values.insert_new_owned(
                 (db, key.to_vec()),
-                Arc::new(Entry::new(Data::String(data))),
+                EntryRef::new(Entry::new(Data::String(data))),
                 hash,
             );
         }
@@ -305,11 +348,60 @@ impl Store {
     }
 }
 
+pub enum EntryLookup<'a> {
+    Inline(&'a Entry),
+    Shared(&'a Arc<Entry>),
+}
+impl<'a> EntryLookup<'a> {
+    #[inline]
+    pub fn entry(&self) -> &'a Entry {
+        match self {
+            Self::Inline(entry) => entry,
+            Self::Shared(entry) => entry,
+        }
+    }
+    #[inline]
+    pub fn into_shared(self) -> Arc<Entry> {
+        match self {
+            Self::Shared(entry) => entry.clone(),
+            Self::Inline(entry) => Arc::new(entry.clone()),
+        }
+    }
+}
+#[derive(Clone)]
+enum EntryRef {
+    Inline(Box<Entry>),
+    Shared(Arc<Entry>),
+}
+impl EntryRef {
+    #[inline]
+    fn new(entry: Entry) -> Self {
+        if matches!(&entry.data, Data::String(value) if value.len() < rr_kernel::SHARED_REPLY_MIN) {
+            Self::Inline(Box::new(entry))
+        } else {
+            Self::Shared(Arc::new(entry))
+        }
+    }
+    #[inline]
+    fn as_ref(&self) -> &Entry {
+        match self {
+            Self::Inline(entry) => entry,
+            Self::Shared(entry) => entry,
+        }
+    }
+    #[inline]
+    fn get_mut(&mut self) -> Option<&mut Entry> {
+        match self {
+            Self::Inline(entry) => Some(entry),
+            Self::Shared(entry) => Arc::get_mut(entry),
+        }
+    }
+}
 #[derive(Clone)]
 struct Slot {
     hash: u64,
     key: Id,
-    entry: Arc<Entry>,
+    entry: EntryRef,
 }
 #[derive(Clone)]
 enum Cell {
@@ -372,12 +464,41 @@ impl Page {
         }
     }
     #[inline]
-    fn get_borrowed(&self, db: u8, key: &[u8], hash: u64) -> Option<&Arc<Entry>> {
+    fn get_borrowed(&self, db: u8, key: &[u8], hash: u64) -> Option<&Entry> {
         let pos = self.find(db, key, hash)?;
         match &self.cells[pos] {
-            Cell::Occupied(slot) => Some(&slot.entry),
+            Cell::Occupied(slot) => Some(slot.entry.as_ref()),
             _ => None,
         }
+    }
+    #[inline(always)]
+    fn find_slot(&self, db: u8, key: &[u8], hash: u64) -> Option<&Slot> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        let mask = self.cells.len() - 1;
+        let mut i = (hash >> 32) as usize & mask;
+        loop {
+            match &self.cells[i] {
+                Cell::Empty => return None,
+                Cell::Deleted => {}
+                Cell::Occupied(slot)
+                    if slot.hash == hash && slot.key.0 == db && bytes_eq(&slot.key.1, key) =>
+                {
+                    return Some(slot);
+                }
+                Cell::Occupied(_) => {}
+            }
+            i = (i + 1) & mask;
+        }
+    }
+    #[inline(always)]
+    fn lookup_handle(&self, db: u8, key: &[u8], hash: u64) -> Option<EntryLookup<'_>> {
+        let slot = self.find_slot(db, key, hash)?;
+        Some(match &slot.entry {
+            EntryRef::Inline(entry) => EntryLookup::Inline(entry),
+            EntryRef::Shared(entry) => EntryLookup::Shared(entry),
+        })
     }
     #[inline]
     fn slot_mut(&mut self, pos: usize) -> &mut Slot {
@@ -431,7 +552,7 @@ impl Page {
             self.grow(target);
         }
     }
-    fn insert_new_owned(&mut self, id: Id, entry: Arc<Entry>, hash: u64) {
+    fn insert_new_owned(&mut self, id: Id, entry: EntryRef, hash: u64) {
         self.ensure_capacity();
         self.insert_no_grow(Slot {
             hash,
@@ -439,7 +560,7 @@ impl Page {
             entry,
         });
     }
-    fn remove_owned(&mut self, id: &Id, hash: u64) -> Option<Arc<Entry>> {
+    fn remove_owned(&mut self, id: &Id, hash: u64) -> Option<EntryRef> {
         let pos = self.find(id.0, &id.1, hash)?;
         match std::mem::replace(&mut self.cells[pos], Cell::Deleted) {
             Cell::Occupied(slot) => {

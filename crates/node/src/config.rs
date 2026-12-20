@@ -340,6 +340,11 @@ impl Config {
         let cluster_announce_bus_port = get("cluster-announce-bus-port")
             .and_then(|v| v.parse::<u16>().ok())
             .filter(|p| *p != 0);
+        if let Some(v) = get("lua-time-limit") {
+            v.trim()
+                .parse::<u64>()
+                .map_err(|_| "invalid lua-time-limit".to_string())?;
+        }
         rr_engine::parse_memory_bytes(get("maxmemory").unwrap_or_else(|| "0".into()).as_bytes())
             .ok_or_else(|| "invalid maxmemory".to_string())?;
         rr_engine::MemoryPolicy::parse(

@@ -61,7 +61,7 @@ redis-cli -p 6380 EVAL "$(cat ratelimit.lua)" 1 rl:user:42 100 60000
 | `bit`, `struct` | Bit operations and binary packing. |
 | `os.clock` | CPU time only. No other `os` or `io` functions. |
 
-Globals are locked. Scripts run under time, instruction, and memory limits. `SCRIPT KILL` stops a script that has not written yet; once it has written, it must finish so that its effects stay atomic.
+Globals are locked. Scripts run under time, instruction, and memory limits; the time limit is configured with `lua-time-limit` (default 5000 ms, runtime-adjustable with `CONFIG SET lua-time-limit`). `SCRIPT KILL` stops a script that has not written yet; once it has written, it must finish so that its effects stay atomic. `redis.set_repl()` controls whether script writes propagate to AOF and replicas.
 
 Replies convert between Lua and RESP2 or RESP3, including maps, sets, booleans, doubles, big numbers, verbatim strings, and attributes.
 

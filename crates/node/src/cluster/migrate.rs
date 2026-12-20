@@ -27,15 +27,22 @@ pub(crate) fn migrate(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         _ => return Reply::err("ERR DB index is out of range"),
     };
     let timeout = match parse_int(&args[4]) {
-        Ok(t) if t >= 0 => t as u64,
-        _ => return Reply::err("ERR timeout is negative"),
+        Ok(t) => {
+            if t <= 0 {
+                1000
+            } else {
+                t as u64
+            }
+        }
+        _ => return Reply::err("ERR timeout is not an integer or out of range"),
     };
     let mut copy = false;
     let mut replace = false;
     let mut auth: Option<(Option<Vec<u8>>, Vec<u8>)> = None;
     let mut keys: Vec<Vec<u8>> = vec![];
+    let mut keys_option = false;
     if !key_or_empty.is_empty() {
-        keys.push(key_or_empty);
+        keys.push(key_or_empty.clone());
     }
     let mut i = 5;
     while i < args.len() {
@@ -51,15 +58,26 @@ pub(crate) fn migrate(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         } else if args[i].eq_ignore_ascii_case(b"AUTH2") && i + 2 < args.len() {
             auth = Some((Some(args[i + 1].clone()), args[i + 2].clone()));
             i += 3;
-        } else if args[i].eq_ignore_ascii_case(b"KEYS") && i + 1 < args.len() {
-            keys.extend_from_slice(&args[i + 1..]);
+        } else if args[i].eq_ignore_ascii_case(b"KEYS") {
+            if !key_or_empty.is_empty() {
+                return Reply::err(
+                    "ERR When using MIGRATE KEYS option, the key argument must be set to the empty string",
+                );
+            }
+            keys_option = true;
+            if i + 1 < args.len() {
+                keys.extend_from_slice(&args[i + 1..]);
+            }
             break;
         } else {
             return Reply::err("ERR syntax error");
         }
     }
-    if keys.is_empty() {
+    if keys.is_empty() && !keys_option {
         return Reply::err("ERR syntax error");
+    }
+    if keys.is_empty() {
+        return Reply::Status("NOKEY");
     }
     let addr = format!("{host}:{port}");
     let sock = match TcpStream::connect(&addr) {
@@ -100,18 +118,37 @@ pub(crate) fn migrate(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         }
     };
     if let Some((user, pass)) = &auth {
-        let res = if let Some(u) = user {
-            send_cmd(&mut writer, &[b"AUTH", u, pass]).and_then(|_| read_status(&mut reader))
+        let sent = if let Some(u) = user {
+            send_cmd(&mut writer, &[b"AUTH", u, pass])
         } else {
-            send_cmd(&mut writer, &[b"AUTH", pass]).and_then(|_| read_status(&mut reader))
+            send_cmd(&mut writer, &[b"AUTH", pass])
         };
-        if !matches!(res, Ok((true, _))) {
-            return Reply::err("ERR Target instance replied with error: authentication failed");
+        if sent.is_err() {
+            return Reply::err("IOERR error or timeout writing to target instance");
+        }
+        match read_status(&mut reader) {
+            Ok((true, _)) => {}
+            Ok((false, err)) => {
+                return Reply::Error(format!("ERR Target instance replied with error: {err}"));
+            }
+            Err(_) => {
+                return Reply::err("IOERR error or timeout reading from target instance");
+            }
         }
     }
     if dest_db != 0 {
-        let _ = send_cmd(&mut writer, &[b"SELECT", dest_db.to_string().as_bytes()]);
-        let _ = read_status(&mut reader);
+        if send_cmd(&mut writer, &[b"SELECT", dest_db.to_string().as_bytes()]).is_err() {
+            return Reply::err("IOERR error or timeout writing to target instance");
+        }
+        match read_status(&mut reader) {
+            Ok((true, _)) => {}
+            Ok((false, err)) => {
+                return Reply::Error(format!("ERR Target instance replied with error: {err}"));
+            }
+            Err(_) => {
+                return Reply::err("IOERR error or timeout reading from target instance");
+            }
+        }
     }
     let sample = engine.clock().sample();
     if engine.clock().enabled() && !sample.trusted() {

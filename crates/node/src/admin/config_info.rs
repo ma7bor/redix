@@ -57,6 +57,19 @@ impl Admin {
                         cfg.insert(key, policy.as_str().as_bytes().to_vec());
                         continue;
                     }
+                    if key == "lua-time-limit" {
+                        let Some(limit) = std::str::from_utf8(&pair[1])
+                            .ok()
+                            .and_then(|v| v.trim().parse::<u64>().ok())
+                        else {
+                            return Reply::err(
+                                "ERR CONFIG SET failed (possibly related to argument 'lua-time-limit') - argument must be a non-negative integer",
+                            );
+                        };
+                        self.engine.set_lua_time_limit(limit);
+                        cfg.insert(key, limit.to_string().into_bytes());
+                        continue;
+                    }
                     if key == "aclfile" {
                         let p = String::from_utf8_lossy(&pair[1]).to_string();
                         if p.is_empty() {

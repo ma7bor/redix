@@ -1,5 +1,5 @@
 //! ACL v2 users, selectors, key permissions and canonical serialization.
-use super::commands::{category_commands, known_command};
+use super::commands::{category_commands, known_command, subcommand_status};
 use crate::acl::{err, glob, hash_password};
 use rr_kernel::Reply;
 use std::collections::BTreeSet;
@@ -58,6 +58,11 @@ impl Selector {
             }
         }
         allowed
+    }
+    pub(crate) fn has_unrestricted_key_access(&self, read: bool, write: bool) -> bool {
+        self.keys
+            .iter()
+            .any(|p| p.pattern == b"*" && (!read || p.read) && (!write || p.write))
     }
     pub(crate) fn is_unrestricted(&self) -> bool {
         self.rules.len() == 1
@@ -163,25 +168,18 @@ impl Selector {
         ])
     }
     fn set_rule(&mut self, allow: bool, rule: &str) {
+        let rule = rule.to_ascii_lowercase();
         if rule == "@all" {
             self.rules.clear();
             self.rules.push((allow, "@all".into()));
             return;
         }
-        if let Some(cat) = rule.strip_prefix('@')
-            && category_commands(cat).is_some()
-        {
-            self.rules.push((allow, format!("@{cat}")));
-            return;
-        }
-        // Replace an identical earlier rule to keep canonical output compact.
-        if let Some(pos) = self.rules.iter().position(|(_, r)| r == rule) {
-            self.rules[pos].0 = allow;
-            let item = self.rules.remove(pos);
-            self.rules.push(item);
-        } else {
-            self.rules.push((allow, rule.to_ascii_lowercase()));
-        }
+        // Adding/removing an entire command subsumes earlier subcommand rules;
+        // exact matches are moved to the end to preserve last-wins ordering.
+        let prefix = format!("{rule}|");
+        self.rules
+            .retain(|(_, r)| r != &rule && (rule.contains('|') || !r.starts_with(&prefix)));
+        self.rules.push((allow, rule));
     }
     fn add_key(&mut self, pattern: &[u8], read: bool, write: bool) {
         if let Some(k) = self.keys.iter_mut().find(|k| k.pattern == pattern) {
@@ -206,9 +204,7 @@ impl Selector {
     fn clear_channels(&mut self) {
         self.channels.clear();
     }
-    fn reset(&mut self) {
-        *self = Selector::empty();
-    }
+
     pub(crate) fn apply_selector_rule(&mut self, token: &str) -> Result<(), Reply> {
         let lower = token.to_ascii_lowercase();
         match lower.as_str() {
@@ -224,7 +220,6 @@ impl Selector {
             "resetchannels" => self.clear_channels(),
             "allcommands" => self.set_rule(true, "@all"),
             "nocommands" => self.set_rule(false, "@all"),
-            "reset" => self.reset(),
             _ => {
                 if let Some(pat) = token.strip_prefix('~') {
                     self.add_key(pat.as_bytes(), true, true);
@@ -235,12 +230,12 @@ impl Selector {
                     self.add_channel(pat.as_bytes());
                 } else if let Some(cat) = lower.strip_prefix("+@") {
                     if cat != "all" && category_commands(cat).is_none() {
-                        return Err(bad_modifier(token));
+                        return Err(unknown_acl(token));
                     }
                     self.set_rule(true, &format!("@{cat}"));
                 } else if let Some(cat) = lower.strip_prefix("-@") {
                     if cat != "all" && category_commands(cat).is_none() {
-                        return Err(bad_modifier(token));
+                        return Err(unknown_acl(token));
                     }
                     self.set_rule(false, &format!("@{cat}"));
                 } else if let Some(cmd) = lower.strip_prefix('+') {
@@ -255,12 +250,25 @@ impl Selector {
         Ok(())
     }
     fn apply_plus_minus(&mut self, allow: bool, cmd: &str, original: &str) -> Result<(), Reply> {
-        if let Some((base, _)) = cmd.split_once('|') {
-            if !known_command(base) {
-                return Err(bad_modifier(original));
-            }
-        } else if !known_command(cmd) {
+        if cmd.is_empty() || cmd.ends_with('|') || cmd.starts_with('|') {
             return Err(bad_modifier(original));
+        }
+        let parts: Vec<&str> = cmd.split('|').collect();
+        if parts.len() > 2 {
+            let valid_sub = subcommand_status(parts[0], parts[1]) == Some(true);
+            if valid_sub {
+                return Err(Reply::Error(format!(
+                    "ERR Error in ACL SETUSER modifier '{original}': Allowing first-arg of a subcommand is not supported"
+                )));
+            }
+            return Err(unknown_acl(original));
+        }
+        let base = parts[0];
+        if !known_command(base) {
+            return Err(unknown_acl(original));
+        }
+        if parts.len() == 2 && subcommand_status(base, parts[1]) == Some(false) {
+            return Err(unknown_acl(original));
         }
         self.set_rule(allow, cmd);
         Ok(())
@@ -291,6 +299,14 @@ fn bad_modifier(token: &str) -> Reply {
     Reply::Error(format!(
         "ERR Error in ACL SETUSER modifier '{token}': Syntax error"
     ))
+}
+fn unknown_acl(token: &str) -> Reply {
+    Reply::Error(format!(
+        "ERR Error in ACL SETUSER modifier '{token}': Unknown command or category name in ACL"
+    ))
+}
+fn valid_password_hash(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[derive(Clone, Debug)]
@@ -382,34 +398,24 @@ impl User {
                     self.nopass = false;
                     self.passwords.insert(hash_password(pw.as_bytes()));
                 } else if let Some(h) = token.strip_prefix('#') {
-                    let h = h.to_ascii_lowercase();
-                    if h.len() != 64 || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
-                        return Err(err(
-                            "ERR Error in ACL SETUSER modifier '#': Invalid password hash",
-                        ));
+                    if !valid_password_hash(h) {
+                        return Err(err(format!(
+                            "ERR Error in ACL SETUSER modifier '{token}': The password hash must be exactly 64 characters and contain only lowercase hexadecimal characters"
+                        )));
                     }
                     self.nopass = false;
-                    self.passwords.insert(h);
+                    self.passwords.insert(h.to_string());
                 } else if let Some(pw) = token.strip_prefix('<') {
                     self.passwords.remove(&hash_password(pw.as_bytes()));
                 } else if let Some(h) = token.strip_prefix('!') {
-                    self.passwords.remove(&h.to_ascii_lowercase());
+                    if !valid_password_hash(h) {
+                        return Err(err(format!(
+                            "ERR Error in ACL SETUSER modifier '{token}': The password hash must be exactly 64 characters and contain only lowercase hexadecimal characters"
+                        )));
+                    }
+                    self.passwords.remove(h);
                 } else {
-                    let before = self.root.command_string();
-                    self.root.apply_selector_rule(token).map_err(|e| {
-                        if let Reply::Error(m) = e {
-                            let inner = m
-                                .split("modifier '")
-                                .nth(1)
-                                .and_then(|x| x.rsplit_once('\''))
-                                .map(|(a, _)| a.to_string())
-                                .unwrap_or_else(|| token.to_string());
-                            bad_modifier(&inner)
-                        } else {
-                            e
-                        }
-                    })?;
-                    let _ = before;
+                    self.root.apply_selector_rule(token)?;
                 }
             }
         }
@@ -422,20 +428,19 @@ impl User {
             .ok_or_else(|| bad_modifier(raw))?;
         let mut selector = Selector::empty();
         for token in inner.split_whitespace() {
-            if matches!(token.to_ascii_lowercase().as_str(), "on" | "off" | "nopass") {
+            if matches!(
+                token.to_ascii_lowercase().as_str(),
+                "on" | "off" | "nopass" | "reset" | "clearselectors"
+            ) {
                 return Err(bad_modifier(raw));
             }
             selector.apply_selector_rule(token).map_err(|e| {
-                if let Reply::Error(m) = e {
-                    let inner = m
-                        .split("modifier '")
-                        .nth(1)
-                        .and_then(|x| x.rsplit_once('\''))
-                        .map(|(a, _)| a.to_string())
-                        .unwrap_or_else(|| token.to_string());
-                    bad_modifier(&inner)
+                if let Reply::Error(m) = e
+                    && m.contains("Unknown command or category name in ACL")
+                {
+                    unknown_acl(raw)
                 } else {
-                    e
+                    bad_modifier(raw)
                 }
             })?;
         }

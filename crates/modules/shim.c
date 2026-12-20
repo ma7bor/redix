@@ -196,3 +196,10 @@ int redix_shim_hash_get(RedisModuleKey *key, int flags, ...) {
     free(outs);
     return r;
 }
+
+int redix_shim_replicate(RedisModuleCtx *ctx, const char *cmdname, const char *fmt, ...) {
+    (void)ctx;
+    (void)cmdname;
+    (void)fmt;
+    return 0;
+}

@@ -56,6 +56,7 @@ pub(crate) fn run_sentinel(cfg: crate::config::Config) -> Result<(), Box<dyn std
     let actual = socket.local_addr()?;
     let sentinel =
         crate::sentinel::Sentinel::load(path, actual.port(), cfg.bind.clone(), cfg.dir.clone())?;
+    sentinel.set_compat(cfg.compat);
     println!("ready {} shards=0 journal=false sentinel=1", actual);
     std::io::Write::flush(&mut std::io::stdout())?;
     rr_transport::listen(socket, move |id| {

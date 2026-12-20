@@ -233,7 +233,7 @@ impl rr_transport::Client for SentinelClient {
                     Reply::bulk("server"),
                     Reply::bulk("redis"),
                     Reply::bulk("version"),
-                    Reply::bulk("7.4.7"),
+                    Reply::bulk(self.sentinel.compat().as_str()),
                     Reply::bulk("proto"),
                     Reply::Int(self.protocol),
                     Reply::bulk("id"),

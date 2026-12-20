@@ -179,6 +179,10 @@ pub struct Frame {
 }
 pub struct HostCtx {
     pub module: String,
+    pub module_ver: i32,
+    pub module_apiver: i32,
+    pub server_version: i32,
+    pub client_id: u64,
     pub db: u8,
     pub dataset: Option<*mut (dyn Dataset + 'static)>,
     pub user: String,
@@ -199,6 +203,10 @@ impl HostCtx {
     pub fn new(module: String, user: String, acl: Arc<Acl>, resp3: bool) -> Self {
         Self {
             module,
+            module_ver: 0,
+            module_apiver: 0,
+            server_version: 0x0007_0407,
+            client_id: 1,
             db: 0,
             dataset: None,
             user,

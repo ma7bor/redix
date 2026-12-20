@@ -25,6 +25,11 @@ impl Outbound {
             Protocol::Resp2
         }
     }
+    pub fn shutdown(&self) {
+        if let Ok(out) = self.writer.lock() {
+            let _ = out.shutdown(Shutdown::Both);
+        }
+    }
     pub fn send(&self, reply: Reply) {
         let p = self.proto();
         let mut buf = Vec::with_capacity(64);
@@ -43,6 +48,17 @@ pub trait Client {
     }
     fn attach(&mut self, _outbound: Outbound) {}
     fn request(&mut self, args: Args, protocol: &mut Protocol) -> (Reply, bool);
+    /// Consume one or more canonical fast frames in-place, appending wire
+    /// replies to `out`. Returning `None` defers to the generic parser.
+    fn fast_requests(
+        &mut self,
+        _buf: &[u8],
+        _cursor: usize,
+        _protocol: &mut Protocol,
+        _out: &mut Output,
+    ) -> io::Result<Option<usize>> {
+        Ok(None)
+    }
     /// Handle a small parsed frame, appending its wire reply to `out`.
     /// The default materializes owned arguments and delegates to `request`;
     /// hot clients override this for common commands without allocating.
@@ -96,7 +112,71 @@ impl Write for Output {
         Ok(())
     }
 }
+fn write_pieces(out: &mut TcpStream, pieces: &[&[u8]]) -> io::Result<()> {
+    let mut idx = 0usize;
+    let mut offset = 0usize;
+    while idx < pieces.len() {
+        let remaining = pieces[idx].len() - offset;
+        if remaining == 0 {
+            idx += 1;
+            offset = 0;
+            continue;
+        }
+        let mut slices = [io::IoSlice::new(&[]); 32];
+        let end = (idx + 32).min(pieces.len());
+        let mut n = 0usize;
+        slices[n] = io::IoSlice::new(&pieces[idx][offset..]);
+        n += 1;
+        for piece in &pieces[idx + 1..end] {
+            slices[n] = io::IoSlice::new(piece);
+            n += 1;
+        }
+        let written = out.write_vectored(&slices[..n])?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write vectored reply",
+            ));
+        }
+        let mut left = written;
+        while left > 0 {
+            let available = pieces[idx].len() - offset;
+            if left < available {
+                offset += left;
+                left = 0;
+            } else {
+                left -= available;
+                idx += 1;
+                offset = 0;
+                if idx >= pieces.len() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
 fn write_vectored_all(out: &mut TcpStream, data: &Output) -> io::Result<()> {
+    if data.shared.len() <= 16 {
+        let empty: &[u8] = &[];
+        let mut pieces = [empty; 33];
+        let mut n = 0usize;
+        let mut cursor = 0usize;
+        for (pos, shared) in &data.shared {
+            if *pos > cursor {
+                pieces[n] = &data.bytes[cursor..*pos];
+                n += 1;
+            }
+            pieces[n] = shared.as_ref().as_ref();
+            n += 1;
+            cursor = *pos;
+        }
+        if cursor < data.bytes.len() {
+            pieces[n] = &data.bytes[cursor..];
+            n += 1;
+        }
+        return write_pieces(out, &pieces[..n]);
+    }
     let mut pieces: Vec<&[u8]> = Vec::with_capacity(data.shared.len() * 2 + 1);
     let mut cursor = 0usize;
     for (pos, shared) in &data.shared {
@@ -109,43 +189,9 @@ fn write_vectored_all(out: &mut TcpStream, data: &Output) -> io::Result<()> {
     if cursor < data.bytes.len() {
         pieces.push(&data.bytes[cursor..]);
     }
-    let mut idx = 0usize;
-    let mut offset = 0usize;
-    while idx < pieces.len() {
-        let remaining = pieces[idx].len() - offset;
-        if remaining == 0 {
-            idx += 1;
-            offset = 0;
-            continue;
-        }
-        let end = (idx + 32).min(pieces.len());
-        let mut slices: Vec<io::IoSlice<'_>> = Vec::with_capacity(end - idx);
-        slices.push(io::IoSlice::new(&pieces[idx][offset..]));
-        for piece in &pieces[idx + 1..end] {
-            slices.push(io::IoSlice::new(piece));
-        }
-        let n = out.write_vectored(&slices)?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "failed to write vectored reply",
-            ));
-        }
-        let mut left = n;
-        while left > 0 {
-            let available = pieces[idx].len() - offset;
-            if left < available {
-                offset += left;
-                left = 0;
-            } else {
-                left -= available;
-                idx += 1;
-                offset = 0;
-            }
-        }
-    }
-    Ok(())
+    write_pieces(out, &pieces)
 }
+
 pub(crate) struct TlsPrefixed<'a> {
     pending: Vec<u8>,
     pos: usize,
@@ -225,6 +271,10 @@ fn process_chunk<C: Client>(
     let mut cursor = 0usize;
     let mut small = SmallFrame::empty();
     loop {
+        if let Some(next) = client.fast_requests(chunk, cursor, p, output)? {
+            cursor = next;
+            continue;
+        }
         if rr_resp::parse_small_frame_into(&mut small, chunk, cursor).is_some() {
             cursor = small.next();
             if small.is_empty() {

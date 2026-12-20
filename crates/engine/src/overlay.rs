@@ -1,8 +1,12 @@
 use super::*;
 use rr_commands::Dataset;
-use rr_kernel::{ClockState, TimeBounds};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::RwLockWriteGuard;
+use rr_kernel::{Args, ClockState, TimeBounds};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::RwLockWriteGuard,
+    time::Duration,
+};
 pub type Changes = HashMap<Id, Option<Entry>>;
 pub struct Overlay<'a> {
     pub db: u8,
@@ -20,6 +24,9 @@ pub struct Overlay<'a> {
     pub user: String,
     pub acl_prechecked: bool,
     pub writes: u64,
+    pub current_prop: u8,
+    pub write_props: HashMap<Id, u8>,
+    pub script_cmd: String,
 }
 pub enum Base<'a> {
     Local(&'a Store),
@@ -46,6 +53,11 @@ impl Dataset for Overlay<'_> {
         match &v {
             Some(_) => self.engine.touch_access(db, k),
             None => self.engine.forget_access(&id),
+        }
+        if self.current_prop != 3 {
+            self.write_props.insert(id.clone(), self.current_prop);
+        } else if !self.write_props.is_empty() {
+            self.write_props.remove(&id);
         }
         self.changes.insert(id, v);
     }
@@ -93,6 +105,11 @@ impl Dataset for Overlay<'_> {
     fn remove_db_key(&mut self, db: u8, k: Vec<u8>) {
         let id = (db, k);
         self.engine.forget_access(&id);
+        if self.current_prop != 3 {
+            self.write_props.insert(id.clone(), self.current_prop);
+        } else if !self.write_props.is_empty() {
+            self.write_props.remove(&id);
+        }
         self.changes.insert(id, None);
     }
     fn db(&self) -> u8 {
@@ -236,7 +253,7 @@ impl Overlay<'_> {
             }
             "PFCOUNT" | "PFMERGE" => a.to_vec(),
             "MOVE" => a.first().cloned().into_iter().collect(),
-            "EVAL" | "EVALSHA" => {
+            "EVAL" | "EVAL_RO" | "EVALSHA" | "EVALSHA_RO" => {
                 let n = a
                     .get(1)
                     .and_then(|x| rr_kernel::integer(x))
@@ -287,14 +304,35 @@ impl Overlay<'_> {
             None
         }
     }
+    fn script_acl_error(&self, user: &str, op: &Op) -> Option<Reply> {
+        let d = self.engine.acl().check_op(user, op).err()?;
+        let msg = match d.reply() {
+            Reply::Error(m) => m.strip_prefix("NOPERM ").unwrap_or(&m).to_string(),
+            _ => "No permissions to access a key".into(),
+        };
+        let info = format!(
+            "id=0 addr=127.0.0.1:0 laddr=127.0.0.1:0 fd=0 name= age=0 idle=0 flags=N db=0 sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 rbs=16384 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={}",
+            self.script_cmd
+        );
+        self.engine
+            .acl()
+            .record(user, d.reason, "lua", &d.object, &info);
+        Some(Reply::Error(format!("ERR ACL failure in script: {msg}")))
+    }
     pub fn apply(&mut self, op: &Op) -> Reply {
+        self.current_prop = 3;
         if rr_commands::requires_8_12(&op.name) && !self.engine.compat().supports_8_12() {
             return rr_commands::unknown_command(&op.name, &op.args);
         }
-        if op.name == "__ACL_CHANGED__" {
-            return Reply::err(
-                "NOPERM ACLs rules changed between the moment the transaction was accumulated and the EXEC call. This command is no longer allowed for the following reason: no permission to execute the command or subcommand",
-            );
+        if let Some(reason) = op.name.strip_prefix("__ACL_CHANGED__") {
+            let why = match reason.trim_start_matches(':') {
+                "key" => "no permission to touch the specified keys",
+                "channel" => "no permission to access one of the channels used as arguments",
+                _ => "no permission to execute the command or subcommand",
+            };
+            return Reply::Error(format!(
+                "NOPERM ACLs rules changed between the moment the transaction was accumulated and the EXEC call. This command is no longer allowed for the following reason: {why}"
+            ));
         }
         if !self.acl_prechecked
             && let Err(e) = self.engine.acl().authorize_op(&self.user, op)
@@ -328,6 +366,7 @@ impl Overlay<'_> {
                 ));
             }
             let name = String::from_utf8_lossy(&a[0]).to_string();
+            self.script_cmd = op.name.to_ascii_lowercase();
             let Some(n) = rr_kernel::integer(&a[1]).and_then(|n| usize::try_from(n).ok()) else {
                 return Reply::err("ERR Number of keys can't be negative");
             };
@@ -336,9 +375,11 @@ impl Overlay<'_> {
             }
             let keys = a[2..2 + n].to_vec();
             let argv = a[2 + n..].to_vec();
-            let Some((code, no_writes)) = self.engine.scripts().function_code(&name) else {
+            let Some((code, flags)) = self.engine.scripts().function_code(&name) else {
                 return Reply::err("ERR Function not found");
             };
+            let no_writes = flags.iter().any(|x| x == "+no-writes");
+            let allow_oom = flags.iter().any(|x| x == "+allow-oom");
             if op.name == "FCALL_RO" && !no_writes {
                 return Reply::err(
                     "ERR Can not execute a script with write flag using *_ro command.",
@@ -348,40 +389,66 @@ impl Overlay<'_> {
             let (id, kill, wrote) = self.engine.scripts().begin();
             let kill_hook = kill.clone();
             let wrote_hook = wrote.clone();
-            let result = rr_scripting::call_function(
+            let repl = Cell::new(3u8);
+            let acl = self.engine.acl().clone();
+            let user = self.user.clone();
+            let timeout = Duration::from_millis(self.engine.lua_time_limit());
+            let mut acl_check = |args: Args| acl.check_script_cmd(&user, &args);
+            let options = rr_scripting::ScriptOptions {
+                version: self.engine.compat().as_str(),
+                timeout,
+                repl: &repl,
+                acl_check: &mut acl_check,
+            };
+            let result = rr_scripting::call_function_with(
                 &code,
                 &name,
                 &keys,
                 &argv,
-                |args| match Op::parse(args) {
-                    Ok(x) => {
-                        if readonly && !x.read_only() {
-                            return Reply::err(
-                                "ERR Write commands are not allowed from read-only scripts.",
-                            );
+                |args| {
+                    if let Some(first) = args.first() {
+                        let name = String::from_utf8_lossy(first).to_ascii_lowercase();
+                        if rr_commands::script_forbidden(&name) {
+                            return Reply::err("ERR This Redis command is not allowed from script");
                         }
-                        let before = self.writes;
-                        let r = if let Err(e) = self.engine.acl().authorize_op(&self.user, &x) {
-                            e
-                        } else if let Some(e) = self.enforce_memory(&x) {
-                            e
-                        } else {
-                            x.run(self, self.now)
-                        };
-                        if self.writes > before {
-                            wrote_hook.store(true, std::sync::atomic::Ordering::Release);
-                        }
-                        r
                     }
-                    Err(e) => e,
+                    match Op::parse(args) {
+                        Ok(x) => {
+                            if readonly && !x.read_only() {
+                                return Reply::err(
+                                    "ERR Write commands are not allowed from read-only scripts.",
+                                );
+                            }
+                            self.current_prop = repl.get();
+                            let before = self.writes;
+                            let r = if let Some(e) = self.script_acl_error(&self.user, &x) {
+                                e
+                            } else if !allow_oom && let Some(e) = self.enforce_memory(&x) {
+                                e
+                            } else {
+                                x.run(self, self.now)
+                            };
+                            if self.writes > before {
+                                wrote_hook.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            r
+                        }
+                        Err(e) => e,
+                    }
                 },
+                options,
                 Some(kill_hook),
                 Some(wrote_hook.clone()),
             );
             self.engine.scripts().end(id);
             result
-        } else if op.name == "EVAL" || op.name == "EVALSHA" {
-            let script = if op.name == "EVAL" {
+        } else if matches!(
+            op.name.as_str(),
+            "EVAL" | "EVAL_RO" | "EVALSHA" | "EVALSHA_RO"
+        ) {
+            let readonly = op.name.ends_with("_RO");
+            self.script_cmd = op.name.to_ascii_lowercase();
+            let script = if matches!(op.name.as_str(), "EVAL" | "EVAL_RO") {
                 let bytes = op.args[0].clone();
                 self.engine.scripts().load(&bytes);
                 bytes
@@ -397,28 +464,54 @@ impl Overlay<'_> {
             let (id, kill, wrote) = self.engine.scripts().begin();
             let kill_hook = kill.clone();
             let wrote_hook = wrote.clone();
-            let result = rr_scripting::eval_script(
+            let repl = Cell::new(3u8);
+            let acl = self.engine.acl().clone();
+            let user = self.user.clone();
+            let timeout = Duration::from_millis(self.engine.lua_time_limit());
+            let mut acl_check = |args: Args| acl.check_script_cmd(&user, &args);
+            let options = rr_scripting::ScriptOptions {
+                version: self.engine.compat().as_str(),
+                timeout,
+                repl: &repl,
+                acl_check: &mut acl_check,
+            };
+            let result = rr_scripting::eval_script_with(
                 &script,
                 &op.args[1..],
-                |a| match Op::parse(a) {
-                    Ok(x) => {
-                        let before = self.writes;
-                        let r = if let Err(e) = self.engine.acl().authorize_op(&self.user, &x) {
-                            e
-                        } else if let Some(e) = self.enforce_memory(&x) {
-                            e
-                        } else {
-                            x.run(self, self.now)
-                        };
-                        if self.writes > before {
-                            wrote.store(true, std::sync::atomic::Ordering::Release);
+                |a| {
+                    if let Some(first) = a.first() {
+                        let name = String::from_utf8_lossy(first).to_ascii_lowercase();
+                        if rr_commands::script_forbidden(&name) {
+                            return Reply::err("ERR This Redis command is not allowed from script");
                         }
-                        r
                     }
-                    Err(e) => e,
+                    match Op::parse(a) {
+                        Ok(x) => {
+                            if readonly && !x.read_only() {
+                                return Reply::err(
+                                    "ERR Write commands are not allowed from read-only scripts.",
+                                );
+                            }
+                            self.current_prop = repl.get();
+                            let before = self.writes;
+                            let r = if let Some(e) = self.script_acl_error(&self.user, &x) {
+                                e
+                            } else if let Some(e) = self.enforce_memory(&x) {
+                                e
+                            } else {
+                                x.run(self, self.now)
+                            };
+                            if self.writes > before {
+                                wrote_hook.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            r
+                        }
+                        Err(e) => e,
+                    }
                 },
+                options,
                 Some(kill_hook),
-                Some(wrote_hook),
+                Some(wrote_hook.clone()),
             );
             self.engine.scripts().end(id);
             result

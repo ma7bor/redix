@@ -24,12 +24,17 @@ fn b64_decode(input: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut buf = 0u32;
     let mut bits = 0u32;
+    let mut padded = false;
     for &c in input {
         if c.is_ascii_whitespace() {
             continue;
         }
         if c == b'=' {
-            break;
+            padded = true;
+            continue;
+        }
+        if padded {
+            return Err(invalid("invalid base64 padding in PEM"));
         }
         let v = match c {
             b'A'..=b'Z' => c - b'A',
@@ -88,6 +93,9 @@ pub fn server_config(
     ca_path: Option<&Path>,
     require_client: bool,
 ) -> io::Result<Arc<ServerConfig>> {
+    if require_client && ca_path.is_none() {
+        return Err(invalid("tls-auth-clients requires tls-ca-cert-file"));
+    }
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cert_data = fs::read(cert_path)?;
     let certs: Vec<CertificateDer<'static>> = pem_blocks(&cert_data, &["CERTIFICATE"])?
@@ -117,7 +125,11 @@ pub fn server_config(
     let config = if let Some(ca) = ca_path {
         let ca_data = fs::read(ca)?;
         let mut roots = rustls::RootCertStore::empty();
-        for c in pem_blocks(&ca_data, &["CERTIFICATE"])? {
+        let blocks = pem_blocks(&ca_data, &["CERTIFICATE"])?;
+        if blocks.is_empty() {
+            return Err(invalid("no CA certificate in PEM file"));
+        }
+        for c in blocks {
             roots
                 .add(CertificateDer::from(c))
                 .map_err(|_| invalid("invalid CA certificate"))?;
@@ -151,6 +163,7 @@ fn serve_tls(
     config: Arc<ServerConfig>,
 ) -> io::Result<()> {
     socket.set_nodelay(true)?;
+    socket.set_read_timeout(Some(Duration::from_secs(300)))?;
     socket.set_write_timeout(Some(Duration::from_secs(30)))?;
     let conn = ServerConnection::new(config).map_err(|_| invalid("TLS handshake setup failed"))?;
     let mut tls = StreamOwned::new(conn, socket);

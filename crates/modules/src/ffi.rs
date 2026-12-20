@@ -8,9 +8,14 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+mod events;
+mod extra;
 mod keys;
 mod strings;
 mod table;
+use events::*;
+pub use events::{has_keyspace_listeners, notify_command_event};
+use extra::*;
 use strings::*;
 pub use table::lookup;
 
@@ -37,6 +42,12 @@ unsafe extern "C" {
     ) -> *mut c_void;
     pub fn redix_shim_log(ctx: *mut CtxRepr, level: *const c_char, fmt: *const c_char, ...);
     pub fn redix_shim_log_io_error(io: *mut c_void, level: *const c_char, fmt: *const c_char, ...);
+    pub fn redix_shim_replicate(
+        ctx: *mut CtxRepr,
+        cmd: *const c_char,
+        fmt: *const c_char,
+        ...
+    ) -> c_int;
     pub fn redix_shim_hash_set(key: *mut c_void, flags: c_int, ...) -> c_int;
     pub fn redix_shim_hash_get(key: *mut c_void, flags: c_int, ...) -> c_int;
 }
@@ -109,14 +120,18 @@ pub extern "C" fn redix_module_call_raw(
     }
     let value = if let Some(ds) = host.dataset {
         match Op::parse(argv) {
-            Ok(op) => {
-                if let Err(e) = host.acl.authorize_op(&host.user, &op) {
-                    CallValue::from_reply(e)
-                } else {
+            Ok(op) => match host.acl.check_op(&host.user, &op) {
+                Err(d) => {
+                    let info = format!("cmd={}", host.current_cmd);
+                    host.acl
+                        .record(&host.user, d.reason, "module", &d.object, &info);
+                    CallValue::from_reply(d.reply())
+                }
+                Ok(()) => {
                     let dataset = unsafe { &mut *ds };
                     CallValue::from_reply(op.run(dataset, host.time))
                 }
-            }
+            },
             Err(e) => CallValue::from_reply(e),
         }
     } else {
@@ -194,11 +209,11 @@ pub(crate) extern "C" fn rm_auto_memory_bucket(_ctx: *mut CtxRepr, _k: c_int) {}
 pub(crate) extern "C" fn rm_set_module_attribs(
     ctx: *mut CtxRepr,
     name: *const c_char,
-    _ver: c_int,
-    _apiver: c_int,
+    ver: c_int,
+    apiver: c_int,
 ) {
     if let Some(host) = with_ctx(ctx as *mut c_void) {
-        crate::set_module_attribs(host, &cstring(name));
+        crate::set_module_attribs(host, &cstring(name), ver, apiver);
     }
 }
 pub(crate) extern "C" fn rm_is_module_name_busy(name: *const c_char) -> c_int {
@@ -263,6 +278,8 @@ pub(crate) extern "C" fn rm_create_subcommand(
         .get(&h.name)
         .map(|c| c.module.clone())
         .unwrap_or_default();
+    rr_engine::Acl::register_command(&full);
+    rr_commands::register_module_command(&full, &cstring(flags), first, last, step);
     reg.commands.insert(
         full,
         crate::CommandEntry {
@@ -699,11 +716,11 @@ pub(crate) extern "C" fn rm_get_context_flags(ctx: *mut CtxRepr) -> c_int {
     }
     f
 }
-pub(crate) extern "C" fn rm_get_client_id(_ctx: *mut CtxRepr) -> c_ulonglong {
-    1
+pub(crate) extern "C" fn rm_get_client_id(ctx: *mut CtxRepr) -> c_ulonglong {
+    with_ctx(ctx as *mut c_void).map_or(1, |h| h.client_id)
 }
-pub(crate) extern "C" fn rm_get_server_version(_ctx: *mut CtxRepr) -> c_int {
-    0
+pub(crate) extern "C" fn rm_get_server_version() -> c_int {
+    crate::current_server_version()
 }
 pub(crate) extern "C" fn rm_get_current_command_name(ctx: *mut CtxRepr) -> *const c_char {
     with_ctx(ctx as *mut c_void).map_or(std::ptr::null(), |h| {
@@ -720,24 +737,6 @@ pub(crate) extern "C" fn rm_signal_modified_key(_ctx: *mut CtxRepr, _key: *mut c
     0
 }
 pub(crate) extern "C" fn rm_replicate_verbatim(_ctx: *mut CtxRepr) -> c_int {
-    0
-}
-pub(crate) extern "C" fn rm_subscribe_keyspace_events(
-    _ctx: *mut CtxRepr,
-    _types: c_int,
-    _cb: *mut c_void,
-) -> c_int {
-    0
-}
-pub(crate) extern "C" fn rm_notify_keyspace_event(
-    _ctx: *mut CtxRepr,
-    _ty: c_int,
-    _event: *const c_char,
-    _key: *mut c_void,
-) -> c_int {
-    0
-}
-pub(crate) extern "C" fn rm_get_notify_keyspace_events() -> c_int {
     0
 }
 pub(crate) extern "C" fn rm_get_my_cluster_id() -> *const c_char {
@@ -790,10 +789,6 @@ pub(crate) extern "C" fn rm_get_current_user_name(ctx: *mut CtxRepr) -> *mut c_v
         .unwrap_or_else(|| "default".into());
     rstring(u.into_bytes()) as *mut c_void
 }
-pub(crate) extern "C" fn rm_get_context_user(_ctx: *mut CtxRepr) -> *const c_void {
-    std::ptr::null()
-}
-pub(crate) extern "C" fn rm_set_context_user(_ctx: *mut CtxRepr, _user: *const c_void) {}
 pub(crate) extern "C" fn rm_load_configs(_ctx: *mut CtxRepr) -> c_int {
     0
 }

@@ -91,11 +91,17 @@ impl Cluster {
                     Ok(s) => s,
                     Err(e) => return e,
                 };
+                let mut seen = HashSet::new();
+                for &slot in &slots {
+                    if !seen.insert(slot) {
+                        return Reply::Error(format!("ERR Slot {slot} specified multiple times"));
+                    }
+                }
                 let mut st = self.state.lock().unwrap();
                 for &slot in &slots {
                     match st.slots[slot as usize].as_deref() {
                         None => {
-                            return Reply::Error(format!("ERR Slot {slot} is already unbound"));
+                            return Reply::Error(format!("ERR Slot {slot} is already unassigned"));
                         }
                         Some(owner) if owner != self.my_id => {
                             return Reply::Error(format!(
@@ -120,6 +126,7 @@ impl Cluster {
                     return Reply::err("ERR wrong number of arguments for 'cluster' command");
                 }
                 let mut slots = Vec::new();
+                let mut seen = HashSet::new();
                 for pair in args.chunks_exact(2) {
                     let start = match parse_slot(&pair[0]) {
                         Ok(s) => s,
@@ -135,6 +142,9 @@ impl Cluster {
                         ));
                     }
                     for s in start..=end {
+                        if !seen.insert(s) {
+                            return Reply::Error(format!("ERR Slot {s} specified multiple times"));
+                        }
                         slots.push(s);
                     }
                 }
@@ -147,7 +157,9 @@ impl Cluster {
                     if !add {
                         match st.slots[slot as usize].as_deref() {
                             None => {
-                                return Reply::Error(format!("ERR Slot {slot} is already unbound"));
+                                return Reply::Error(format!(
+                                    "ERR Slot {slot} is already unassigned"
+                                ));
                             }
                             Some(owner) if owner != self.my_id => {
                                 return Reply::Error(format!(
@@ -286,8 +298,23 @@ impl Cluster {
             Ok(s) => s,
             Err(e) => return e,
         };
+        let me_is_slave = self
+            .state
+            .lock()
+            .unwrap()
+            .nodes
+            .get(&self.my_id)
+            .is_some_and(|n| n.is_slave());
+        if me_is_slave {
+            return Reply::err("ERR Please use SETSLOT only with masters.");
+        }
         let opt = args[1].to_ascii_uppercase();
         if opt == b"STABLE" {
+            if args.len() != 2 {
+                return Reply::err(
+                    "ERR Invalid CLUSTER SETSLOT action or number of arguments. Try CLUSTER HELP",
+                );
+            }
             let mut st = self.state.lock().unwrap();
             st.migrating.remove(&slot);
             st.importing.remove(&slot);
@@ -300,10 +327,13 @@ impl Cluster {
             let target = String::from_utf8_lossy(&args[2]).to_string();
             let mut st = self.state.lock().unwrap();
             if st.slots.get(slot as usize).and_then(|o| o.as_deref()) != Some(self.my_id.as_str()) {
-                return Reply::err("ERR I'm not the owner of hash slot");
+                return Reply::Error(format!("ERR I'm not the owner of hash slot {slot}"));
             }
-            if !st.nodes.contains_key(&target) || target == self.my_id {
+            let Some(node) = st.nodes.get(&target) else {
                 return Reply::Error(format!("ERR I don't know about node {target}"));
+            };
+            if node.is_slave() {
+                return Reply::err("ERR Target node is not a master");
             }
             st.migrating.insert(slot, target);
             drop(st);
@@ -314,8 +344,14 @@ impl Cluster {
         if opt == b"IMPORTING" && args.len() == 3 {
             let source = String::from_utf8_lossy(&args[2]).to_string();
             let mut st = self.state.lock().unwrap();
-            if !st.nodes.contains_key(&source) || source == self.my_id {
+            if st.slots.get(slot as usize).and_then(|o| o.as_deref()) == Some(self.my_id.as_str()) {
+                return Reply::Error(format!("ERR I'm already the owner of hash slot {slot}"));
+            }
+            let Some(node) = st.nodes.get(&source) else {
                 return Reply::Error(format!("ERR I don't know about node {source}"));
+            };
+            if node.is_slave() {
+                return Reply::err("ERR Target node is not a master");
             }
             st.importing.insert(slot, source);
             drop(st);
@@ -326,8 +362,23 @@ impl Cluster {
         if opt == b"NODE" && args.len() == 3 {
             let target = String::from_utf8_lossy(&args[2]).to_string();
             let mut st = self.state.lock().unwrap();
-            if !st.nodes.contains_key(&target) {
+            let Some(node) = st.nodes.get(&target) else {
                 return Reply::Error(format!("ERR Unknown node {target}"));
+            };
+            if node.is_slave() {
+                return Reply::err("ERR Target node is not a master");
+            }
+            if st.slots.get(slot as usize).and_then(|o| o.as_deref()) == Some(self.my_id.as_str())
+                && target != self.my_id
+                && self
+                    .engine
+                    .all_keys()
+                    .iter()
+                    .any(|(_, k)| key_slot(k) == slot)
+            {
+                return Reply::Error(format!(
+                    "ERR Can't assign hashslot {slot} to a different node while I still hold keys for this hash slot."
+                ));
             }
             let was_importing = st.importing.remove(&slot).is_some();
             st.migrating.remove(&slot);
@@ -382,6 +433,19 @@ impl Cluster {
         } else {
             port.saturating_add(10000)
         };
+        {
+            let st = self.state.lock().unwrap();
+            if let Some(existing) = st
+                .nodes
+                .values()
+                .find(|n| n.id != self.my_id && n.ip == ip && n.port == port)
+            {
+                let node = existing.clone();
+                drop(st);
+                self.ensure_link(&node, true);
+                return Reply::Status("OK");
+            }
+        }
         let id = self.next_local_id();
         let node = Node {
             id: id.clone(),
@@ -488,21 +552,50 @@ impl Cluster {
         } else {
             false
         };
+        let was_slave;
+        let (keep_epoch, keep_vote, keep_config, old_id) = {
+            let st = self.state.lock().unwrap();
+            let me = st.nodes.get(&self.my_id);
+            was_slave = me.is_some_and(|n| n.is_slave());
+            (
+                st.current_epoch,
+                st.last_vote_epoch,
+                me.map_or(0, |n| n.config_epoch),
+                self.my_id.clone(),
+            )
+        };
+        if !was_slave && !self.engine.all_keys().is_empty() {
+            return Reply::err(
+                "ERR CLUSTER RESET can't be called with master nodes containing keys",
+            );
+        }
         self.engine.stop_replication();
         self.replica.store(false, Ordering::Release);
         *self.master_addr.lock().unwrap() = None;
+        if was_slave {
+            let mut conn = self.engine.connect(0);
+            let _ = conn.execute(
+                0,
+                vec![rr_commands::Op {
+                    name: "FLUSHALL".into(),
+                    args: vec![],
+                }],
+                false,
+            );
+        }
         let mut st = self.state.lock().unwrap();
-        let id = if hard {
-            self.next_local_id()
-        } else {
-            self.my_id.clone()
-        };
+        let id = if hard { self.next_local_id() } else { old_id };
         st.nodes.clear();
         st.slots.iter_mut().for_each(|s| *s = None);
         st.migrating.clear();
         st.importing.clear();
-        st.current_epoch = 0;
-        st.last_vote_epoch = 0;
+        if hard {
+            st.current_epoch = 0;
+            st.last_vote_epoch = 0;
+        } else {
+            st.current_epoch = keep_epoch;
+            st.last_vote_epoch = keep_vote;
+        }
         st.failover = None;
         let ip = self
             .announce_ip
@@ -520,7 +613,7 @@ impl Cluster {
                 ping_sent: 0,
                 pong_received: 0,
                 last_ping_sent: 0,
-                config_epoch: 0,
+                config_epoch: if hard { 0 } else { keep_config },
                 link_state: "connected".into(),
                 last_seen: now_ms(),
                 fail_time: 0,

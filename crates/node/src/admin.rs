@@ -4,7 +4,7 @@ mod config_info;
 use rr_commands::Op;
 use rr_engine::Engine;
 use rr_kernel::{Args, OK, Reply, integer};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Mutex;
 use std::{
@@ -18,6 +18,13 @@ use std::{
 fn seconds() -> i64 {
     (rr_kernel::monotonic_unix_ms() / 1000) as i64
 }
+pub(crate) struct ClientAclState {
+    pub outbound: Option<rr_transport::Outbound>,
+    pub user: String,
+    pub channels: BTreeSet<Vec<u8>>,
+    pub patterns: BTreeSet<Vec<u8>>,
+    pub provenance: BTreeSet<String>,
+}
 pub struct Admin {
     pub engine: Arc<Engine>,
     pub replica: std::sync::Arc<AtomicBool>,
@@ -28,6 +35,8 @@ pub struct Admin {
     config: Mutex<BTreeMap<String, Vec<u8>>>,
     replicas: Mutex<HashMap<u64, TcpStream>>,
     replica_ports: Mutex<HashMap<u64, u16>>,
+    acl_clients: Mutex<HashMap<u64, Arc<Mutex<ClientAclState>>>>,
+    pending_acl_kills: Mutex<BTreeSet<u64>>,
     pub(crate) master: std::sync::Arc<Mutex<Option<(String, u16)>>>,
 }
 impl Admin {
@@ -40,6 +49,48 @@ impl Admin {
     pub fn unregister_client(&self, id: u64) {
         self.replicas.lock().unwrap().remove(&id);
         self.replica_ports.lock().unwrap().remove(&id);
+    }
+    pub(crate) fn register_acl_client(&self, id: u64, state: Arc<Mutex<ClientAclState>>) {
+        self.acl_clients.lock().unwrap().insert(id, state);
+    }
+    pub(crate) fn unregister_acl_client(&self, id: u64) {
+        self.acl_clients.lock().unwrap().remove(&id);
+    }
+    pub(crate) fn take_pending_acl_kill(&self, id: u64) -> bool {
+        self.pending_acl_kills.lock().unwrap().remove(&id)
+    }
+    fn recheck_acl_clients(&self, current_id: u64) {
+        let states: Vec<(u64, Arc<Mutex<ClientAclState>>)> = self
+            .acl_clients
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, state)| (*id, state.clone()))
+            .collect();
+        let acl = self.engine.acl();
+        for (id, state) in states {
+            let outbound = {
+                let snap = state.lock().unwrap();
+                let mut inactive = !acl.user_active(&snap.user);
+                if !inactive && (!snap.channels.is_empty() || !snap.patterns.is_empty()) {
+                    inactive = snap.provenance.iter().any(|user| !acl.user_active(user))
+                        || !acl.subscriptions_allowed(&snap.user, &snap.channels, &snap.patterns);
+                }
+                if inactive {
+                    if id == current_id {
+                        self.pending_acl_kills.lock().unwrap().insert(id);
+                        None
+                    } else {
+                        snap.outbound.clone()
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(out) = outbound {
+                out.shutdown();
+            }
+        }
     }
     pub fn set_port(&self, port: u16) {
         self.port.store(port, Ordering::Release);
@@ -61,6 +112,7 @@ impl Admin {
             ("requirepass", ""),
             ("maxmemory", "0"),
             ("maxmemory-policy", "noeviction"),
+            ("lua-time-limit", "5000"),
             ("tcp-keepalive", "300"),
             ("dir", "."),
             ("dbfilename", "dump.rdb"),
@@ -112,6 +164,13 @@ impl Admin {
         );
         engine.set_maxmemory(maxmemory);
         engine.set_maxmemory_policy(policy);
+        let lua_limit = config
+            .get("lua-time-limit")
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(5000);
+        config.insert("lua-time-limit".into(), lua_limit.to_string().into_bytes());
+        engine.set_lua_time_limit(lua_limit);
         Arc::new(Self {
             engine,
             replica,
@@ -122,17 +181,19 @@ impl Admin {
             config: Mutex::new(config),
             replicas: Mutex::new(HashMap::new()),
             replica_ports: Mutex::new(HashMap::new()),
+            acl_clients: Mutex::new(HashMap::new()),
+            pending_acl_kills: Mutex::new(BTreeSet::new()),
             master,
         })
     }
-    pub fn request(self: &Arc<Self>, user: &str, a: &Args) -> Option<Reply> {
+    pub fn request(self: &Arc<Self>, user: &str, a: &Args, client_id: u64) -> Option<Reply> {
         let first = a.first()?.to_ascii_uppercase();
         if first.as_slice() == b"AUTH" {
             return None;
         }
         self.engine.evict_if_needed();
         if first.as_slice() == b"ACL" {
-            return Some(self.acl(user, a));
+            return Some(self.acl(user, a, client_id));
         }
         if first.as_slice() == b"CONFIG" {
             return Some(self.config(a));
@@ -300,7 +361,7 @@ impl Admin {
         })
     }
 
-    fn acl(&self, user: &str, a: &Args) -> Reply {
+    fn acl(&self, user: &str, a: &Args, client_id: u64) -> Reply {
         let acl = self.engine.acl();
         let sub = a.get(1).map(|x| x.to_ascii_uppercase()).unwrap_or_default();
         let bad = || Reply::err("ERR wrong number of arguments");
@@ -320,20 +381,28 @@ impl Admin {
             ),
             b"SETUSER" if a.len() >= 3 => {
                 let name = String::from_utf8_lossy(&a[2]).to_string();
-                match acl.set_user(&name, &a[3..]) {
+                let r = match acl.set_user(&name, &a[3..]) {
                     Ok(()) => OK,
                     Err(e) => e,
+                };
+                if !matches!(r, Reply::Error(_)) {
+                    self.recheck_acl_clients(client_id);
                 }
+                r
             }
             b"DELUSER" if a.len() >= 3 => {
                 let names: Vec<String> = a[2..]
                     .iter()
                     .map(|x| String::from_utf8_lossy(x).to_string())
                     .collect();
-                match acl.del_user(&names) {
+                let r = match acl.del_user(&names) {
                     Ok(n) => Reply::Int(n),
                     Err(e) => e,
+                };
+                if !matches!(r, Reply::Error(_)) {
+                    self.recheck_acl_clients(client_id);
                 }
+                r
             }
             b"GETUSER" if a.len() == 3 => {
                 let name = String::from_utf8_lossy(&a[2]).to_string();
@@ -381,13 +450,13 @@ impl Admin {
                         acl.log_reset();
                         OK
                     } else {
-                        match integer(&a[2]).filter(|n| *n > 0) {
-                            Some(n) => acl.log_reply(Some(n as usize)),
-                            None => bad(),
+                        match integer(&a[2]) {
+                            Some(n) => acl.log_reply(Some(n.max(0) as usize)),
+                            None => Reply::err("ERR value is not an integer or out of range"),
                         }
                     }
                 } else {
-                    acl.log_reply(None)
+                    acl.log_reply(Some(10))
                 }
             }
             b"DRYRUN" if a.len() >= 4 => {
@@ -409,6 +478,9 @@ impl Admin {
                 } else {
                     acl.save_file(&path)
                 };
+                if sub == b"LOAD" && result.is_ok() {
+                    self.recheck_acl_clients(client_id);
+                }
                 match result {
                     Ok(()) => OK,
                     Err(e) => e,
@@ -491,7 +563,8 @@ impl Admin {
                 if code_idx >= a.len() {
                     return Reply::err("ERR Function code is missing");
                 }
-                match hub.load_library(&a[code_idx], replace) {
+                match hub.load_library_compat(&a[code_idx], replace, self.engine.compat().as_str())
+                {
                     Ok(name) => Reply::Bulk(name.into_bytes()),
                     Err(e) => e,
                 }
@@ -538,7 +611,7 @@ impl Admin {
                 } else {
                     "append".into()
                 };
-                match hub.function_restore(&a[2], &policy) {
+                match hub.function_restore_compat(&a[2], &policy, self.engine.compat().as_str()) {
                     Ok(()) => OK,
                     Err(e) => e,
                 }
@@ -561,14 +634,22 @@ impl Admin {
     fn script(&self, a: &Args) -> Reply {
         let sub = a.get(1).map(|x| x.to_ascii_uppercase()).unwrap_or_default();
         let hub = self.engine.scripts();
+        let arity = |name: &str| {
+            Reply::Error(format!(
+                "ERR wrong number of arguments for 'script|{}' command",
+                name.to_ascii_lowercase()
+            ))
+        };
         match sub.as_slice() {
             b"LOAD" if a.len() == 3 => Reply::Bulk(hub.load(&a[2]).into_bytes()),
-            b"EXISTS" => Reply::Array(
+            b"LOAD" => arity("LOAD"),
+            b"EXISTS" if a.len() >= 3 => Reply::Array(
                 hub.exists(&a[2..])
                     .into_iter()
                     .map(|x| Reply::Int(x as i64))
                     .collect(),
             ),
+            b"EXISTS" => arity("EXISTS"),
             b"FLUSH" if a.len() <= 3 => {
                 if a.len() == 3
                     && !a[2].eq_ignore_ascii_case(b"ASYNC")
@@ -579,9 +660,29 @@ impl Admin {
                 hub.flush();
                 OK
             }
+            b"FLUSH" => arity("FLUSH"),
             b"KILL" if a.len() == 2 => hub.kill(),
-            b"DEBUG" => OK,
-            b"HELP" => Reply::Array(vec![Reply::bulk("SCRIPT LOAD <script>")]),
+            b"KILL" => arity("KILL"),
+            b"DEBUG" if a.len() == 3 => {
+                if a[2].eq_ignore_ascii_case(b"YES")
+                    || a[2].eq_ignore_ascii_case(b"SYNC")
+                    || a[2].eq_ignore_ascii_case(b"NO")
+                {
+                    OK
+                } else {
+                    Reply::err("ERR Use SCRIPT DEBUG YES/SYNC/NO")
+                }
+            }
+            b"DEBUG" => arity("DEBUG"),
+            b"HELP" if a.len() == 2 => Reply::Array(vec![
+                Reply::bulk("SCRIPT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:"),
+                Reply::bulk("DEBUG (YES|SYNC|NO)"),
+                Reply::bulk("EXISTS <sha1> [<sha1> ...]"),
+                Reply::bulk("FLUSH [ASYNC|SYNC]"),
+                Reply::bulk("KILL"),
+                Reply::bulk("LOAD <script>"),
+                Reply::bulk("HELP"),
+            ]),
             _ => Reply::err(
                 "ERR unknown subcommand or wrong number of arguments for 'script' command",
             ),
@@ -622,8 +723,13 @@ fn module_command(engine: &Engine, a: &Args) -> Reply {
             } else {
                 args.extend_from_slice(&a[3..]);
             }
-            let result = rr_modules::load_module(&path, args, configs);
-            if rr_modules::commands_registered() {
+            let result = rr_modules::load_module_with_version(
+                &path,
+                args,
+                configs,
+                rr_modules::version_number(engine.compat().as_str()),
+            );
+            if result.is_ok() || rr_modules::commands_registered() {
                 engine.mark_modules_active();
             }
             match result {

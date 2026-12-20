@@ -1,4 +1,5 @@
-use super::admin::Admin;
+use super::admin::{Admin, ClientAclState};
+mod pubsub;
 use super::cluster;
 use super::support::{client_info, is_blocking};
 use rr_commands::Op;
@@ -20,6 +21,35 @@ fn command3(bytes: &[u8], expected: [u8; 3]) -> bool {
     let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
     let target = u32::from_le_bytes([expected[0], expected[1], expected[2], 0]);
     (word & 0x00DF_DFDF) == target
+}
+#[inline(always)]
+fn write_fast_get(
+    out: &mut rr_transport::Output,
+    protocol: Protocol,
+    read: rr_engine::FastRead<'_>,
+) {
+    match read {
+        rr_engine::FastRead::Missing => {
+            out.bytes_mut().extend_from_slice(match protocol {
+                Protocol::Resp3 => b"_\r\n",
+                Protocol::Resp2 => b"$-1\r\n",
+            });
+        }
+        rr_engine::FastRead::String(value) => {
+            rr_resp::write_bulk(out.bytes_mut(), value);
+        }
+        rr_engine::FastRead::SharedString(entry) => {
+            rr_resp::write_bulk_header(out.bytes_mut(), entry.bytes().len());
+            out.push_shared(entry);
+            out.bytes_mut().extend_from_slice(b"\r\n");
+        }
+        rr_engine::FastRead::WrongType => {
+            out.bytes_mut().push(b'-');
+            out.bytes_mut()
+                .extend_from_slice(rr_commands::WRONGTYPE.as_bytes());
+            out.bytes_mut().extend_from_slice(b"\r\n");
+        }
+    }
 }
 fn upper_cow(b: &[u8]) -> Cow<'_, str> {
     match std::str::from_utf8(b) {
@@ -72,7 +102,7 @@ impl Backend for Adapter {
             }
             let mut ops = ops;
             for op in &mut ops {
-                if op.name == "__ACL_CHANGED__" {
+                if op.name.starts_with("__ACL_CHANGED__") {
                     continue;
                 }
                 if let Err(denial) = self.acl.check_op(user, op) {
@@ -84,7 +114,7 @@ impl Backend for Adapter {
                         &self.client_info,
                     );
                     *op = Op {
-                        name: "__ACL_CHANGED__".into(),
+                        name: format!("__ACL_CHANGED__:{}", denial.reason),
                         args: vec![],
                     };
                 }
@@ -119,6 +149,7 @@ pub(crate) struct Client {
     flags: Arc<ClientFlags>,
     replica_port: u16,
     fast_ok: bool,
+    acl_state: Arc<std::sync::Mutex<ClientAclState>>,
 }
 impl Client {
     fn new(
@@ -148,6 +179,13 @@ impl Client {
             flags,
             replica_port: 0,
             fast_ok: false,
+            acl_state: Arc::new(std::sync::Mutex::new(ClientAclState {
+                outbound: None,
+                user: "default".into(),
+                channels: BTreeSet::new(),
+                patterns: BTreeSet::new(),
+                provenance: BTreeSet::new(),
+            })),
         };
         client.refresh_fast_ok();
         client
@@ -166,164 +204,11 @@ impl Client {
         self.acl_gen = self.acl.generation();
         self.unrestricted = self.acl.is_unrestricted(&user);
         self.user = user;
+        self.acl_state.lock().unwrap().user = self.user.clone();
         self.refresh_fast_ok();
-    }
-    fn clear_subs(&mut self) {
-        self.admin.unregister_client(self.id);
-        let pubsub = self.admin.engine.pubsub();
-        for c in std::mem::take(&mut self.channels) {
-            pubsub.unsubscribe(self.id, &c);
-        }
-        for p in std::mem::take(&mut self.patterns) {
-            pubsub.punsubscribe(self.id, &p);
-        }
-        self.refresh_fast_ok();
-    }
-    fn total_subs(&self) -> i64 {
-        (self.channels.len() + self.patterns.len()) as i64
-    }
-    fn confirmation(kind: &str, name: Reply, count: i64) -> Reply {
-        Reply::Push(vec![Reply::bulk(kind), name, Reply::Int(count)])
-    }
-    fn pubsub_command(&mut self, name: &str, args: &Args) -> Option<Reply> {
-        let pubsub = self.admin.engine.pubsub().clone();
-        match name {
-            "SUBSCRIBE" | "PSUBSCRIBE" => {
-                if args.len() < 2 {
-                    return Some(Reply::Error(format!(
-                        "ERR wrong number of arguments for '{}' command",
-                        name.to_ascii_lowercase()
-                    )));
-                }
-                let Some(sink) = self.sink.clone() else {
-                    return Some(Reply::err("ERR pubsub unavailable"));
-                };
-                let mut replies = vec![];
-                let is_pattern = name == "PSUBSCRIBE";
-                for item in &args[1..] {
-                    if is_pattern {
-                        pubsub.psubscribe(self.id, &sink, item);
-                        self.patterns.insert(item.clone());
-                    } else {
-                        pubsub.subscribe(self.id, &sink, item);
-                        self.channels.insert(item.clone());
-                    }
-                    let count = self.total_subs();
-                    replies.push(Self::confirmation(
-                        if is_pattern {
-                            "psubscribe"
-                        } else {
-                            "subscribe"
-                        },
-                        Reply::Bulk(item.clone()),
-                        count,
-                    ));
-                }
-                Some(Reply::Multi(replies))
-            }
-            "UNSUBSCRIBE" | "PUNSUBSCRIBE" => {
-                let is_pattern = name == "PUNSUBSCRIBE";
-                let requested: Vec<Vec<u8>> = if args.len() > 1 {
-                    args[1..].to_vec()
-                } else if is_pattern {
-                    self.patterns.iter().cloned().collect()
-                } else {
-                    self.channels.iter().cloned().collect()
-                };
-                let mut replies = vec![];
-                if requested.is_empty() {
-                    let count = self.total_subs();
-                    replies.push(Self::confirmation(
-                        if is_pattern {
-                            "punsubscribe"
-                        } else {
-                            "unsubscribe"
-                        },
-                        Reply::Null,
-                        count,
-                    ));
-                } else {
-                    for item in requested {
-                        if is_pattern {
-                            pubsub.punsubscribe(self.id, &item);
-                            self.patterns.remove(&item);
-                        } else {
-                            pubsub.unsubscribe(self.id, &item);
-                            self.channels.remove(&item);
-                        }
-                        let count = self.total_subs();
-                        replies.push(Self::confirmation(
-                            if is_pattern {
-                                "punsubscribe"
-                            } else {
-                                "unsubscribe"
-                            },
-                            Reply::Bulk(item),
-                            count,
-                        ));
-                    }
-                }
-                Some(Reply::Multi(replies))
-            }
-            "PUBSUB" => {
-                let sub = args
-                    .get(1)
-                    .map(|x| x.to_ascii_uppercase())
-                    .unwrap_or_default();
-                match sub.as_slice() {
-                    b"CHANNELS" => {
-                        let pattern = args.get(2).map(Vec::as_slice);
-                        if args.len() > 3 {
-                            return Some(Reply::err(
-                                "ERR wrong number of arguments for 'pubsub|channels' command",
-                            ));
-                        }
-                        Some(Reply::Array(
-                            pubsub
-                                .channels(pattern)
-                                .into_iter()
-                                .map(Reply::Bulk)
-                                .collect(),
-                        ))
-                    }
-                    b"NUMSUB" => {
-                        let chans: Vec<Vec<u8>> = args[2..].to_vec();
-                        Some(Reply::Array(
-                            pubsub
-                                .numsub(&chans)
-                                .into_iter()
-                                .flat_map(|(c, n)| [Reply::Bulk(c), Reply::Int(n as i64)])
-                                .collect(),
-                        ))
-                    }
-                    b"NUMPAT" => Some(Reply::Int(pubsub.numpat() as i64)),
-                    b"SHARDCHANNELS" => {
-                        let pattern = args.get(2).map(Vec::as_slice);
-                        Some(Reply::Array(
-                            pubsub
-                                .channels(pattern)
-                                .into_iter()
-                                .map(Reply::Bulk)
-                                .collect(),
-                        ))
-                    }
-                    b"SHARDNUMSUB" => {
-                        let chans: Vec<Vec<u8>> = args[2..].to_vec();
-                        Some(Reply::Array(
-                            pubsub
-                                .numsub(&chans)
-                                .into_iter()
-                                .flat_map(|(c, n)| [Reply::Bulk(c), Reply::Int(n as i64)])
-                                .collect(),
-                        ))
-                    }
-                    _ => Some(Reply::err("ERR unknown subcommand")),
-                }
-            }
-            _ => None,
-        }
     }
 }
+
 impl Client {
     #[inline]
     fn fast_ready(&self) -> bool {
@@ -332,6 +217,7 @@ impl Client {
 }
 impl Drop for Client {
     fn drop(&mut self) {
+        self.admin.unregister_acl_client(self.id);
         self.admin.engine.pubsub().disconnect(self.id);
     }
 }
@@ -354,7 +240,51 @@ impl rr_transport::Client for Client {
         Ok(false)
     }
     fn attach(&mut self, outbound: Outbound) {
-        self.sink = Some(Arc::new(Sink(outbound)));
+        self.sink = Some(Arc::new(Sink(outbound.clone())));
+        self.acl_state.lock().unwrap().outbound = Some(outbound);
+        self.admin
+            .register_acl_client(self.id, self.acl_state.clone());
+    }
+    fn fast_requests(
+        &mut self,
+        buf: &[u8],
+        mut cursor: usize,
+        p: &mut Protocol,
+        out: &mut rr_transport::Output,
+    ) -> io::Result<Option<usize>> {
+        let start = cursor;
+        let db = self.session.db();
+        let protocol = *p;
+        let fast_ok = self.fast_ok;
+        let acl_gen = self.acl_gen;
+        let acl = &self.acl;
+        let conn = &mut self.session.backend_mut().conn;
+        loop {
+            if !(fast_ok && acl_gen == acl.generation()) {
+                break;
+            }
+            let Some(frame) = rr_resp::parse_fast_get_set(buf, cursor) else {
+                break;
+            };
+            match frame {
+                rr_resp::FastFrame::Get { key, next } => {
+                    let handled =
+                        conn.try_fast_get(db, key, |read| write_fast_get(out, protocol, read));
+                    if handled.is_none() {
+                        break;
+                    }
+                    cursor = next;
+                }
+                rr_resp::FastFrame::Set { key, value, next } => {
+                    if !conn.fast_set_string(db, key, value) {
+                        break;
+                    }
+                    out.bytes_mut().extend_from_slice(b"+OK\r\n");
+                    cursor = next;
+                }
+            }
+        }
+        Ok((cursor != start).then_some(cursor))
     }
     fn request_frame(
         &mut self,
@@ -371,28 +301,7 @@ impl rr_transport::Client for Client {
                 .session
                 .backend()
                 .conn
-                .try_fast_get(db, key, |read| match read {
-                    rr_engine::FastRead::Missing => {
-                        out.bytes_mut().extend_from_slice(match protocol {
-                            Protocol::Resp3 => b"_\r\n",
-                            Protocol::Resp2 => b"$-1\r\n",
-                        });
-                    }
-                    rr_engine::FastRead::String(value) => {
-                        rr_resp::write_bulk(out.bytes_mut(), value);
-                    }
-                    rr_engine::FastRead::SharedString(entry) => {
-                        rr_resp::write_bulk_header(out.bytes_mut(), entry.bytes().len());
-                        out.push_shared(entry);
-                        out.bytes_mut().extend_from_slice(b"\r\n");
-                    }
-                    rr_engine::FastRead::WrongType => {
-                        out.bytes_mut().push(b'-');
-                        out.bytes_mut()
-                            .extend_from_slice(rr_commands::WRONGTYPE.as_bytes());
-                        out.bytes_mut().extend_from_slice(b"\r\n");
-                    }
-                });
+                .try_fast_get(db, key, |read| write_fast_get(out, protocol, read));
             if handled.is_some() {
                 return Ok(false);
             }
@@ -504,21 +413,23 @@ impl rr_transport::Client for Client {
         if !self.session.in_multi() && name.as_ref() == "HELLO" {
             let acl = self.admin.engine.acl().clone();
             let mut i = 1;
+            let mut final_user: Option<String> = None;
             while i < args.len() {
                 if args[i].eq_ignore_ascii_case(b"AUTH") && i + 2 < args.len() {
                     let u = String::from_utf8_lossy(&args[i + 1]).to_string();
                     match acl.authenticate(Some(&u), &args[i + 2]) {
-                        Ok(u) => {
-                            self.set_user(u);
-                            self.authed = true;
-                            self.refresh_fast_ok();
-                        }
+                        Ok(u) => final_user = Some(u),
                         Err(e) => return (e, false),
                     }
                     i += 3;
                 } else {
                     i += 1;
                 }
+            }
+            if let Some(u) = final_user {
+                self.set_user(u);
+                self.authed = true;
+                self.refresh_fast_ok();
             }
         }
         if name.as_ref() == "REPLCONF"
@@ -621,6 +532,25 @@ impl rr_transport::Client for Client {
                     }
                     _ => {}
                 }
+                if matches!(name.as_ref(), "FCALL" | "FCALL_RO")
+                    && let Some(fname) = args.get(1)
+                {
+                    let fname = String::from_utf8_lossy(fname);
+                    if self
+                        .admin
+                        .engine
+                        .scripts()
+                        .function_code(&fname)
+                        .is_some_and(|(_, flags)| flags.iter().any(|f| f == "+no-cluster"))
+                    {
+                        return (
+                            Reply::err(
+                                "ERR Can not run script on cluster, 'no-cluster' flag is set.",
+                            ),
+                            false,
+                        );
+                    }
+                }
                 if !matches!(
                     name.as_ref(),
                     "INFO"
@@ -669,8 +599,11 @@ impl rr_transport::Client for Client {
                         return (d.into_reply(), false);
                     }
                 }
-                if let Some(r) = self.admin.request(&self.user, &args) {
+                if let Some(r) = self.admin.request(&self.user, &args, self.id) {
                     set_proto(self, p);
+                    if self.admin.take_pending_acl_kill(self.id) {
+                        return (r, true);
+                    }
                     return (r, false);
                 }
             } else if matches!(name.as_ref(), "READONLY" | "READWRITE" | "ASKING") {
@@ -711,10 +644,13 @@ impl rr_transport::Client for Client {
                     | "LASTSAVE"
                     | "BGSAVE"
                     | "SAVE"
-            ) && let Some(r) = self.admin.request(&self.user, &args)
+            ) && let Some(r) = self.admin.request(&self.user, &args, self.id)
             {
                 self.flags.asking.store(false, Ordering::Release);
                 set_proto(self, p);
+                if self.admin.take_pending_acl_kill(self.id) {
+                    return (r, true);
+                }
                 return (r, false);
             }
             if let Some(r) = rr_modules::dispatch(
@@ -722,11 +658,16 @@ impl rr_transport::Client for Client {
                 &self.user,
                 self.session.db(),
                 self.session.protocol == 3,
+                self.id,
                 &args,
             ) {
                 set_proto(self, p);
                 return (r, false);
             }
+        }
+        if name.as_ref() == "EXEC" {
+            let info = client_info(self.id, "exec", &self.user, self.session.protocol);
+            self.session.backend_mut().client_info = info;
         }
         let r = self.session.request(args);
         self.refresh_fast_ok();

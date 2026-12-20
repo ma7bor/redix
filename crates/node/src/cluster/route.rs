@@ -73,7 +73,9 @@ fn numkeys_keys(args: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
 pub fn extract_keys(name: &str, args: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
     let upper = name.to_ascii_uppercase();
     match upper.as_str() {
-        "EVAL" | "EVALSHA" | "FCALL" | "FCALL_RO" => return numkeys_keys(args),
+        "EVAL" | "EVAL_RO" | "EVALSHA" | "EVALSHA_RO" | "FCALL" | "FCALL_RO" => {
+            return numkeys_keys(args);
+        }
         "XREAD" | "XREADGROUP" => return find_streams_keys(args),
         "WATCH" => return Some(args.to_vec()),
         "SORT" | "SORT_RO" => {
@@ -288,6 +290,7 @@ impl Cluster {
                 | "XRANGE"
                 | "XREVRANGE"
                 | "EVAL_RO"
+                | "EVALSHA_RO"
                 | "FCALL_RO"
                 | "SORT_RO"
                 | "DUMP"

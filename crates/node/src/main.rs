@@ -40,6 +40,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         clock,
     )?;
     engine.set_compat(cfg.compat);
+    engine.set_keyspace_hook(
+        rr_modules::notify_command_event,
+        rr_modules::has_keyspace_listeners,
+    );
     if let Some(path) = &cfg.aclfile {
         engine.acl().load_file(path).map_err(|e| {
             format!(

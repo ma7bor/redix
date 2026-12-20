@@ -223,6 +223,8 @@ pub(crate) fn scan_page<T>(items: Vec<T>, cursor: usize, count: usize) -> (Bytes
 fn list(v: Vec<&[u8]>) -> Option<Vec<&[u8]>> {
     Some(v)
 }
+pub use flags::script_forbidden;
+pub use flags::{module_command_acl_keys, register_module_command, unregister_module_command};
 pub fn unknown_command(name: &str, args: &Args) -> Reply {
     let mut suffix = String::new();
     for arg in args {
@@ -340,7 +342,7 @@ impl Op {
             "XREAD" | "XGROUP" | "XREADGROUP" | "XPENDING" | "XINFO" => n >= 1,
             "XCLAIM" | "XAUTOCLAIM" => n >= 4,
             "XSETID" => n >= 2,
-            "EVAL" | "EVALSHA" => n >= 2,
+            "EVAL" | "EVAL_RO" | "EVALSHA" | "EVALSHA_RO" => n >= 2,
             "FCALL" | "FCALL_RO" => n >= 2,
             _ => return Err(unknown_command(&name, &a)),
         };
@@ -682,12 +684,12 @@ impl Op {
                 if name == "MSET" { OK } else { Reply::Int(1) }
             }
             "PUBLISH" => Reply::Int(s.publish(&a[0], &a[1])),
-            "EVAL" | "EVALSHA" => Reply::err("ERR recursive evaluation"),
+            "EVAL" | "EVAL_RO" | "EVALSHA" | "EVALSHA_RO" => Reply::err("ERR recursive evaluation"),
             _ => return Err(Reply::err("ERR unhandled command")),
         })
     }
     pub fn read_only(&self) -> bool {
-        matches!(
+        let builtin = matches!(
             self.name.as_str(),
             "GET"
                 | "GETRANGE"
@@ -779,6 +781,10 @@ impl Op {
                 | "XREVRANGE"
                 | "XPENDING"
                 | "XINFO"
-        )
+                | "EVAL_RO"
+                | "EVALSHA_RO"
+                | "FCALL_RO"
+        );
+        builtin || flags::module_command_is_readonly(&self.name)
     }
 }

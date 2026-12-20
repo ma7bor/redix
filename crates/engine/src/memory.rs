@@ -148,8 +148,7 @@ impl Engine {
         let guards: Vec<_> = self.shards.iter().map(|s| s.read().unwrap()).collect();
         let mut total = 0u64;
         for guard in &guards {
-            let image = guard.image();
-            for (id, entry) in image.iter() {
+            for (id, entry) in guard.iter() {
                 total = total.saturating_add(entry_bytes(&id.1, entry) as u64);
             }
         }
@@ -175,8 +174,7 @@ impl Engine {
         let mut total = 0u64;
         for shard in &self.shards {
             let guard = shard.read().unwrap();
-            let image = guard.image();
-            for (id, entry) in image.iter() {
+            for (id, entry) in guard.iter() {
                 total = total.saturating_add(entry_bytes(&id.1, entry) as u64);
             }
         }
@@ -290,8 +288,7 @@ struct Candidate {
 }
 
 fn collect_store(store: &Store, changes: &Changes, out: &mut Vec<RawCandidate>) {
-    let image = store.image();
-    for (id, entry) in image.iter() {
+    for (id, entry) in store.iter() {
         if changes.contains_key(id) {
             continue;
         }
@@ -428,6 +425,11 @@ impl Overlay<'_> {
         }
         for id in selected {
             self.engine.forget_access(&id);
+            if self.current_prop != 3 {
+                self.write_props.insert(id.clone(), self.current_prop);
+            } else if !self.write_props.is_empty() {
+                self.write_props.remove(&id);
+            }
             self.changes.insert(id, None);
         }
         (total > limit && deny_oom).then(oom)

@@ -96,8 +96,16 @@ impl ScriptHub {
     }
 
     pub fn load_library(&self, code: &[u8], replace: bool) -> Result<String, Reply> {
-        let meta: LibraryMeta =
-            rr_scripting::validate_library(code).map_err(|m| Reply::Error(format!("ERR {m}")))?;
+        self.load_library_compat(code, replace, "7.4.7")
+    }
+    pub fn load_library_compat(
+        &self,
+        code: &[u8],
+        replace: bool,
+        version: &str,
+    ) -> Result<String, Reply> {
+        let meta: LibraryMeta = rr_scripting::validate_library_with(code, version)
+            .map_err(|m| Reply::Error(format!("ERR {m}")))?;
         let mut st = self.functions.lock().unwrap();
         if st.libs.contains_key(&meta.name) && !replace {
             return Err(Reply::Error(format!(
@@ -135,10 +143,10 @@ impl ScriptHub {
     pub fn flush_libraries(&self) {
         self.functions.lock().unwrap().libs.clear();
     }
-    pub fn function_code(&self, name: &str) -> Option<(Vec<u8>, bool)> {
+    pub fn function_code(&self, name: &str) -> Option<(Vec<u8>, Vec<String>)> {
         let st = self.functions.lock().unwrap();
         st.find_function(name)
-            .map(|(lib, f)| (lib.code.clone(), f.flags.iter().any(|x| x == "+no-writes")))
+            .map(|(lib, f)| (lib.code.clone(), f.flags.clone()))
     }
     pub fn library_codes(&self) -> Vec<Vec<u8>> {
         self.functions
@@ -150,7 +158,15 @@ impl ScriptHub {
             .collect()
     }
     pub fn restore_library(&self, code: &[u8], replace: bool) -> Result<(), Reply> {
-        self.load_library(code, replace).map(|_| ())
+        self.restore_library_compat(code, replace, "7.4.7")
+    }
+    pub fn restore_library_compat(
+        &self,
+        code: &[u8],
+        replace: bool,
+        version: &str,
+    ) -> Result<(), Reply> {
+        self.load_library_compat(code, replace, version).map(|_| ())
     }
     pub fn function_list(&self, pattern: Option<&[u8]>, withcode: bool) -> Reply {
         let st = self.functions.lock().unwrap();
@@ -228,6 +244,14 @@ impl ScriptHub {
         rr_persistence::rdb::encode_functions_dump(&codes)
     }
     pub fn function_restore(&self, payload: &[u8], policy: &str) -> Result<(), Reply> {
+        self.function_restore_compat(payload, policy, "7.4.7")
+    }
+    pub fn function_restore_compat(
+        &self,
+        payload: &[u8],
+        policy: &str,
+        version: &str,
+    ) -> Result<(), Reply> {
         let policy = policy.to_ascii_lowercase();
         if !matches!(policy.as_str(), "append" | "replace" | "flush") {
             return Err(Reply::err(
@@ -239,7 +263,7 @@ impl ScriptHub {
         // Validate every library first so restore is atomic.
         let mut parsed = Vec::with_capacity(codes.len());
         for code in &codes {
-            let meta = rr_scripting::validate_library(code)
+            let meta = rr_scripting::validate_library_with(code, version)
                 .map_err(|m| Reply::Error(format!("ERR {m}")))?;
             parsed.push((code.clone(), meta));
         }

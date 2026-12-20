@@ -40,34 +40,38 @@ impl Log {
         client_info: &str,
     ) {
         let now = millis();
-        if let Some(e) = self.entries.iter_mut().find(|e| {
+        if let Some(pos) = self.entries.iter().position(|e| {
             e.username == username
                 && e.reason == reason
                 && e.context == context
                 && e.object == object
+                && now.abs_diff(e.updated) <= 60_000
         }) {
+            let mut e = self.entries.remove(pos);
             e.count += 1;
             e.updated = now;
             e.client_info = client_info.to_string();
-            e.entry_id = self.next_id;
-            self.next_id += 1;
+            self.entries.insert(0, e);
             return;
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.entries.push(Entry {
-            count: 1,
-            reason: reason.to_string(),
-            context: context.to_string(),
-            object: object.to_vec(),
-            username: username.to_string(),
-            client_info: client_info.to_string(),
-            entry_id: id,
-            created: now,
-            updated: now,
-        });
+        self.entries.insert(
+            0,
+            Entry {
+                count: 1,
+                reason: reason.to_string(),
+                context: context.to_string(),
+                object: object.to_vec(),
+                username: username.to_string(),
+                client_info: client_info.to_string(),
+                entry_id: id,
+                created: now,
+                updated: now,
+            },
+        );
         if self.entries.len() > MAX_ENTRIES {
-            self.entries.remove(0);
+            self.entries.truncate(MAX_ENTRIES);
         }
     }
     pub(crate) fn reset(&mut self) {
@@ -85,7 +89,6 @@ impl Log {
     }
     pub(crate) fn reply(&self, count: Option<usize>) -> Reply {
         let mut list: Vec<&Entry> = self.entries.iter().collect();
-        list.sort_by_key(|e| std::cmp::Reverse(e.entry_id));
         if let Some(n) = count {
             list.truncate(n);
         }

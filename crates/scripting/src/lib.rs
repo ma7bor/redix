@@ -23,7 +23,10 @@ pub trait Sandbox<H: ScriptHost> {
 }
 
 mod lua;
-pub use lua::{FunctionMeta, LibraryMeta, call_function, eval, eval_script, validate_library};
+pub use lua::{
+    FunctionMeta, LibraryMeta, ScriptOptions, call_function, call_function_with, eval, eval_script,
+    eval_script_with, validate_library, validate_library_with,
+};
 pub fn sha1_hex(data: &[u8]) -> String {
     let mut h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
     let bit_len = (data.len() as u64).wrapping_mul(8);

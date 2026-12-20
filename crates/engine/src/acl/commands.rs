@@ -74,7 +74,9 @@ pub(crate) const ALL_COMMANDS: &[&str] = &[
     "mset",
     "msetnx",
     "eval",
+    "eval_ro",
     "evalsha",
+    "evalsha_ro",
     "script",
     "hset",
     "hmset",
@@ -220,6 +222,44 @@ pub(crate) const ALL_COMMANDS: &[&str] = &[
     "fcall",
     "fcall_ro",
     "lcs",
+    "asking",
+    "cluster",
+    "debug",
+    "failover",
+    "geoadd",
+    "geodist",
+    "geohash",
+    "geopos",
+    "georadius",
+    "georadius_ro",
+    "georadiusbymember",
+    "georadiusbymember_ro",
+    "geosearch",
+    "geosearchstore",
+    "latency",
+    "lolwut",
+    "migrate",
+    "module",
+    "monitor",
+    "pfadd",
+    "pfcount",
+    "pfdebug",
+    "pfmerge",
+    "pfselftest",
+    "readonly",
+    "readwrite",
+    "replicaof",
+    "restore-asking",
+    "role",
+    "shutdown",
+    "slaveof",
+    "slowlog",
+    "spublish",
+    "ssubscribe",
+    "sunsubscribe",
+    "sync",
+    "wait",
+    "waitaof",
 ];
 pub(crate) const CATEGORIES: &[&str] = &[
     "admin",
@@ -339,7 +379,141 @@ pub(crate) fn category_commands(cat: &str) -> Option<Vec<&'static str>> {
     };
     Some(s.split_whitespace().collect())
 }
+static DYNAMIC_COMMANDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+fn dynamic_commands() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    DYNAMIC_COMMANDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+pub fn subcommand_status(base: &str, sub: &str) -> Option<bool> {
+    let list: &[&str] = match base {
+        "acl" => &[
+            "load", "deluser", "list", "dryrun", "log", "users", "setuser", "save", "getuser",
+            "genpass", "whoami", "cat", "help",
+        ],
+        "config" => &["get", "set", "rewrite", "resetstat", "help"],
+        "client" => &[
+            "caching",
+            "pause",
+            "getredir",
+            "no-touch",
+            "id",
+            "getname",
+            "reply",
+            "kill",
+            "setinfo",
+            "setname",
+            "help",
+            "info",
+            "no-evict",
+            "tracking",
+            "list",
+            "unblock",
+            "trackinginfo",
+            "unpause",
+        ],
+        "command" => &[
+            "docs",
+            "getkeysandflags",
+            "count",
+            "getkeys",
+            "info",
+            "help",
+            "list",
+        ],
+        "cluster" => &[
+            "bumpepoch",
+            "nodes",
+            "slaves",
+            "setslot",
+            "set-config-epoch",
+            "reset",
+            "delslots",
+            "forget",
+            "shards",
+            "keyslot",
+            "count-failure-reports",
+            "help",
+            "slots",
+            "myshardid",
+            "saveconfig",
+            "meet",
+            "delslotsrange",
+            "links",
+            "addslots",
+            "myid",
+            "replicate",
+            "flushslots",
+            "countkeysinslot",
+            "getkeysinslot",
+            "replicas",
+            "info",
+            "failover",
+            "addslotsrange",
+        ],
+        "function" => &[
+            "restore", "dump", "kill", "load", "help", "list", "delete", "flush", "stats",
+        ],
+        "script" => &["help", "debug", "exists", "kill", "load", "flush"],
+        "object" => &["freq", "help", "idletime", "encoding", "refcount"],
+        "memory" => &["doctor", "malloc-stats", "usage", "purge", "help", "stats"],
+        "xgroup" => &[
+            "delconsumer",
+            "createconsumer",
+            "setid",
+            "create",
+            "destroy",
+            "help",
+        ],
+        "xinfo" => &["help", "groups", "consumers", "stream"],
+        "module" => &["help", "loadex", "list", "load", "unload"],
+        "latency" => &[
+            "doctor",
+            "graph",
+            "histogram",
+            "history",
+            "latest",
+            "reset",
+            "help",
+        ],
+        "slowlog" => &["get", "len", "reset", "help"],
+        "sentinel" => &[
+            "masters",
+            "master",
+            "replicas",
+            "slaves",
+            "sentinels",
+            "get-master-addr-by-name",
+            "ckquorum",
+            "failover",
+            "reset",
+            "flushconfig",
+            "remove",
+            "monitor",
+            "set",
+            "config",
+            "is-master-down-by-addr",
+            "myid",
+            "simulate-failure",
+            "pending-scripts",
+            "help",
+        ],
+        _ => return None,
+    };
+    Some(list.contains(&sub))
+}
 pub(crate) fn known_command(cmd: &str) -> bool {
     let base = cmd.split('|').next().unwrap_or(cmd);
-    ALL_COMMANDS.contains(&base)
+    ALL_COMMANDS.contains(&base) || dynamic_commands().lock().unwrap().contains(base)
+}
+pub fn register_dynamic_command(cmd: &str) {
+    dynamic_commands()
+        .lock()
+        .unwrap()
+        .insert(cmd.to_ascii_lowercase());
+}
+pub fn unregister_dynamic_command(cmd: &str) {
+    dynamic_commands()
+        .lock()
+        .unwrap()
+        .remove(&cmd.to_ascii_lowercase());
 }

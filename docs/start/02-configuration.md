@@ -63,6 +63,7 @@ include /etc/redix/tls.conf
 | `shards` | CPU count, at most 64 | Number of keyspace shards, from 1 to 64. Each shard has its own lock. Can change between restarts without losing data. |
 | `dir` | `.` | Working directory for snapshot, AOF, and cluster files. |
 | `redis-compat-version` | `7.4.7` | Redis compatibility profile selected at startup: `7.4.7`, `8.12.0`, `8.12.1`, or `8.12.2`. Controls command metadata, `INFO redis_version`, and availability of 8.12-only commands; it is independent of RESP2/RESP3. Invalid values stop startup. |
+| `lua-time-limit` | `5000` | Maximum Lua execution time in milliseconds before a running script is aborted; `0` disables the limit. Also adjustable at runtime with `CONFIG SET lua-time-limit`. |
 
 ## Persistence
 

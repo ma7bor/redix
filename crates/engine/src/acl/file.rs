@@ -114,6 +114,12 @@ impl Acl {
                 }
                 i += 1;
             }
+            if users.contains_key(&name) {
+                return Err(line_error(
+                    idx + 1,
+                    &format!("Duplicate user '{name}' found"),
+                ));
+            }
             users.insert(name, u);
         }
         if !users.contains_key("default") {

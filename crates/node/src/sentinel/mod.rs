@@ -7,7 +7,7 @@ mod views;
 pub use client::SentinelClient;
 pub use conn::RespConn;
 use rr_engine::PubSub;
-use rr_kernel::Reply;
+use rr_kernel::{RedisCompat, Reply};
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
@@ -178,6 +178,7 @@ pub struct Sentinel {
     pub state: Mutex<SentinelState>,
     pub pubsub: Arc<PubSub>,
     pub config_file: PathBuf,
+    pub compat: std::sync::atomic::AtomicU8,
     pub port: u16,
     pub bind: String,
     pub ip: String,
@@ -202,11 +203,15 @@ impl Sentinel {
             m.last_ok = now;
             m.link_up = true;
         }
+        let mut config = parsed.config;
+        config
+            .entry("loglevel".into())
+            .or_insert_with(|| "notice".into());
         let state = SentinelState {
             my_id,
             current_epoch: parsed.current_epoch,
             masters,
-            config: parsed.config,
+            config,
             announce_ip: parsed.announce_ip,
             announce_port: parsed.announce_port,
             resolve_hostnames: parsed.resolve_hostnames,
@@ -227,6 +232,7 @@ impl Sentinel {
             state: Mutex::new(state),
             pubsub: Arc::new(PubSub::default()),
             config_file,
+            compat: std::sync::atomic::AtomicU8::new(RedisCompat::V7_4_7 as u8),
             port,
             bind,
             ip,
@@ -242,6 +248,12 @@ impl Sentinel {
         Ok(s)
     }
 
+    pub fn set_compat(&self, compat: RedisCompat) {
+        self.compat.store(compat as u8, Ordering::Release);
+    }
+    pub fn compat(&self) -> RedisCompat {
+        RedisCompat::from_u8(self.compat.load(Ordering::Acquire)).unwrap_or_default()
+    }
     pub fn event(&self, level: &str, ty: &str, ri: Option<(&str, &str, u16)>, msg: &str) {
         if level == "debug" {
             return;
@@ -364,17 +376,29 @@ impl Sentinel {
                     return Reply::err("ERR No such master with that name");
                 };
                 let usable = m.sentinels.values().filter(|p| !p.down).count() + 1;
-                if usable >= m.quorum && usable > usable / 2 {
-                    Reply::Bulk(
-                        format!(
-                            "OK {usable} usable Sentinels. Quorum and failover authorization can be reached"
-                        )
-                        .into_bytes(),
-                    )
-                } else {
-                    Reply::Error(format!(
-                        "NOQUORUM {usable} usable Sentinels. Not enough available Sentinels to reach the specified quorum for this master"
+                let voters = m.sentinels.len() + 1;
+                let noquorum = usable < m.quorum;
+                let noauth = usable < voters / 2 + 1;
+                if !noquorum && !noauth {
+                    Reply::Simple(format!(
+                        "OK {usable} usable Sentinels. Quorum and failover authorization can be reached"
                     ))
+                } else {
+                    let mut msg = format!("NOQUORUM {usable} usable Sentinels. ");
+                    if noquorum {
+                        msg.push_str(
+                            "Not enough available Sentinels to reach the specified quorum for this master",
+                        );
+                    }
+                    if noauth {
+                        if noquorum {
+                            msg.push_str(". ");
+                        }
+                        msg.push_str(
+                            "Not enough available Sentinels to reach the majority and authorize a failover",
+                        );
+                    }
+                    Reply::Error(msg)
                 }
             }
             b"FAILOVER" if args.len() == 1 => {
@@ -395,14 +419,14 @@ impl Sentinel {
                     if let Some(m) = st.masters.get_mut(&name) {
                         let ip = m.ip.clone();
                         let port = m.port;
-                        let quorum = m.quorum;
-                        let da = m.down_after_ms;
-                        let ft = m.failover_timeout;
-                        let ps = m.parallel_syncs;
-                        let mut fresh = Master::new(&name, &ip, port, quorum, now_ms());
-                        fresh.down_after_ms = da;
-                        fresh.failover_timeout = ft;
-                        fresh.parallel_syncs = ps;
+                        let mut fresh = Master::new(&name, &ip, port, m.quorum, now_ms());
+                        fresh.down_after_ms = m.down_after_ms;
+                        fresh.failover_timeout = m.failover_timeout;
+                        fresh.parallel_syncs = m.parallel_syncs;
+                        fresh.auth_pass = m.auth_pass.clone();
+                        fresh.auth_user = m.auth_user.clone();
+                        fresh.notification_script = m.notification_script.clone();
+                        fresh.client_reconfig_script = m.client_reconfig_script.clone();
                         fresh.config_epoch = m.config_epoch;
                         *m = fresh;
                         count += 1;
@@ -430,6 +454,12 @@ impl Sentinel {
             b"MONITOR" if args.len() == 4 => {
                 let name = String::from_utf8_lossy(&args[0]).to_string();
                 let ip = String::from_utf8_lossy(&args[1]).to_string();
+                if name.is_empty() || name.chars().any(char::is_control) {
+                    return Reply::err("ERR Master name must not contain control characters");
+                }
+                if ip.chars().any(char::is_control) {
+                    return Reply::err("ERR Invalid IP address");
+                }
                 let port = match rr_kernel::integer(&args[2]).filter(|p| (1..=65535).contains(p)) {
                     Some(p) => p as u16,
                     None => return Reply::err("ERR Invalid port"),
@@ -454,20 +484,27 @@ impl Sentinel {
                 let _ = self.rewrite_config();
                 Reply::Status("OK")
             }
-            b"SET" if args.len() >= 3 && (args.len() - 2).is_multiple_of(2) => {
+            b"SET" if !args.is_empty() => {
+                if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
+                    return Reply::err("ERR wrong number of arguments for 'sentinel|set' command");
+                }
                 let name = String::from_utf8_lossy(&args[0]).to_string();
                 self.set_master(&name, &args[1..])
             }
             b"CONFIG" => self.config_command(args),
             b"IS-MASTER-DOWN-BY-ADDR" if args.len() == 4 => self.is_master_down(args),
             b"SIMULATE-FAILURE" if args.len() == 1 => {
-                let f = String::from_utf8_lossy(&args[0]).to_string();
+                let f = String::from_utf8_lossy(&args[0]).to_ascii_lowercase();
                 if f == "help" {
                     Reply::Array(vec![
                         Reply::bulk("crash-after-election"),
+                        Reply::bulk("crash-after-promotion"),
                         Reply::bulk("crash-after-send-ack"),
                     ])
-                } else if matches!(f.as_str(), "crash-after-election" | "crash-after-send-ack") {
+                } else if matches!(
+                    f.as_str(),
+                    "crash-after-election" | "crash-after-promotion" | "crash-after-send-ack"
+                ) {
                     self.state.lock().unwrap().simfailure = f;
                     Reply::Status("OK")
                 } else {
@@ -558,33 +595,10 @@ impl Sentinel {
     pub fn info(&self) -> Vec<u8> {
         let st = self.state.lock().unwrap();
         let mut s = format!(
-            "# Server\r\nredis_version:7.4.7\r\nredis_mode:sentinel\r\nprocess_id:{}\r\n\r\n# Sentinel\r\nsentinel_masters:{}\r\nsentinel_tilt:0\r\nsentinel_running_scripts:0\r\nsentinel_scripts_queue_length:0\r\nsentinel_simulate_failure_flags:0\r\nmaster0:name={},status={},address={}:{},slaves={},sentinels={}\r\n",
+            "# Server\r\nredis_version:{}\r\nredis_mode:sentinel\r\nprocess_id:{}\r\n\r\n# Sentinel\r\nsentinel_masters:{}\r\nsentinel_tilt:0\r\nsentinel_running_scripts:0\r\nsentinel_scripts_queue_length:0\r\nsentinel_simulate_failure_flags:0\r\n",
+            self.compat().as_str(),
             std::process::id(),
             st.masters.len(),
-            st.masters.keys().next().cloned().unwrap_or_default(),
-            if st.masters.values().any(|m| m.odown) {
-                "odown"
-            } else if st.masters.values().any(|m| m.sdown) {
-                "sdown"
-            } else {
-                "ok"
-            },
-            st.masters
-                .values()
-                .next()
-                .map(|m| m.ip.as_str())
-                .unwrap_or(""),
-            st.masters.values().next().map(|m| m.port).unwrap_or(0),
-            st.masters
-                .values()
-                .next()
-                .map(|m| m.replicas.len())
-                .unwrap_or(0),
-            st.masters
-                .values()
-                .next()
-                .map(|m| m.sentinels.len())
-                .unwrap_or(0),
         );
         for (i, m) in st.masters.values().enumerate() {
             let status = if m.odown {
@@ -640,11 +654,24 @@ pub fn run_script(path: &str, args: &[&str], timeout_ms: Option<u64>) {
     cmd.args(args);
     match cmd.spawn() {
         Ok(mut child) => {
-            if let Some(ms) = timeout_ms {
-                thread::sleep(Duration::from_millis(ms));
-                let _ = child.kill();
+            let started = std::time::Instant::now();
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {
+                        if timeout_ms
+                            .is_some_and(|ms| started.elapsed() >= Duration::from_millis(ms))
+                        {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            eprintln!("sentinel script timed out: {path}");
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
             }
-            let _ = child.wait();
         }
         Err(e) => eprintln!("sentinel script failed: {e}"),
     }

@@ -109,11 +109,22 @@ pub fn lookup(name: &str) -> Option<*mut c_void> {
     api!("GetServerVersion", rm_get_server_version);
     api!("GetCurrentCommandName", rm_get_current_command_name);
     api!("SetModuleOptions", rm_set_module_options);
+    api!("AvoidReplicaTraffic", rm_noop_int);
+    api!("SendChildHeartbeat", rm_noop_void);
+    api!("ExitFromChild", rm_noop_int);
+    api!("KillForkChild", rm_noop_int);
+    api!("Fork", rm_noop_int);
+    api!("RedactClientCommandArgument", rm_noop_int);
+    api!("GetClientCertificate", rm_noop_ptr);
     api!("GetModuleOptionsAll", rm_get_module_options_all);
     api!("SignalModifiedKey", rm_signal_modified_key);
     api!("ReplicateVerbatim", rm_replicate_verbatim);
     api!("SubscribeToKeyspaceEvents", rm_subscribe_keyspace_events);
     api!("NotifyKeyspaceEvent", rm_notify_keyspace_event);
+    api!(
+        "NotifyKeyspaceEventWithSubkeys",
+        rm_notify_keyspace_event_with_subkeys
+    );
     api!("GetNotifyKeyspaceEvents", rm_get_notify_keyspace_events);
     api!("GetMyClusterID", rm_get_my_cluster_id);
     api!("GetClusterSize", rm_get_cluster_size);
@@ -124,6 +135,38 @@ pub fn lookup(name: &str) -> Option<*mut c_void> {
     api!("KeyAtPosWithFlags", rm_key_at_pos_with_flags);
     api!("Log", redix_shim_log);
     api!("LogIOError", redix_shim_log_io_error);
+    api!("StringCompare", rm_string_compare);
+    api!("TrimStringAllocation", rm_trim_string_allocation);
+    api!("MallocSize", rm_malloc_size);
+    api!("MallocUsableSize", rm_malloc_usable_size);
+    api!("MallocSizeString", rm_malloc_size_string);
+    api!("MallocSizeDict", rm_malloc_size_dict);
+    api!("GetDbIdFromModuleKey", rm_get_db_id_from_module_key);
+    api!("GetKeyNameFromModuleKey", rm_get_key_name_from_module_key);
+    api!("HashFieldMinExpire", rm_hash_field_min_expire);
+    api!("DbSize", rm_dbsize);
+    api!("RandomKey", rm_random_key);
+    api!("PublishMessage", rm_publish_message);
+    api!("PublishMessageShard", rm_publish_message);
+    api!("GetUsedMemoryRatio", rm_get_used_memory_ratio);
+    api!("GetUsedMemoryRatioEstimate", rm_get_used_memory_ratio);
+    api!("GetContextFlagsAll", rm_get_context_flags_all);
+    api!(
+        "GetKeyspaceNotificationFlagsAll",
+        rm_get_keyspace_notification_flags_all
+    );
+    api!("GetClientNameById", rm_get_client_name_by_id);
+    api!("SetClientNameById", rm_set_client_name_by_id);
+    api!("GetClientUserNameById", rm_get_client_user_name_by_id);
+    api!(
+        "DeauthenticateAndCloseClient",
+        rm_deauthenticate_and_close_client
+    );
+    api!("GetLRU", rm_get_lru);
+    api!("SetLRU", rm_set_lru);
+    api!("GetLFU", rm_get_lfu);
+    api!("SetLFU", rm_set_lfu);
+    api!("Replicate", redix_shim_replicate);
     api!("GetCurrentUserName", rm_get_current_user_name);
     api!("GetContextUser", rm_get_context_user);
     api!("SetContextUser", rm_set_context_user);

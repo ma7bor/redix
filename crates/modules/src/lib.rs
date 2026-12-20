@@ -52,6 +52,11 @@ pub struct Registry {
     pub configs: BTreeMap<String, String>,
 }
 static ANY_COMMANDS: AtomicBool = AtomicBool::new(false);
+static SERVER_VERSION: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0x0007_0407);
+pub fn current_server_version() -> i32 {
+    SERVER_VERSION.load(Ordering::Relaxed)
+}
 #[inline]
 pub fn commands_registered() -> bool {
     ANY_COMMANDS.load(Ordering::Acquire)
@@ -122,6 +127,15 @@ pub fn load_module(
     args: Vec<Vec<u8>>,
     configs: Vec<(String, String)>,
 ) -> Result<String, String> {
+    load_module_with_version(path, args, configs, 0x0007_0407)
+}
+
+pub fn load_module_with_version(
+    path: &str,
+    args: Vec<Vec<u8>>,
+    configs: Vec<(String, String)>,
+    server_version: i32,
+) -> Result<String, String> {
     let resolved = if Path::new(path).exists() {
         path.to_string()
     } else {
@@ -143,6 +157,7 @@ pub fn load_module(
         unsafe { dlclose(handle) };
         return Err("module does not export RedisModule_OnLoad".into());
     }
+    SERVER_VERSION.store(server_version, Ordering::Release);
     let mut host = Box::new(HostCtx::new(
         String::new(),
         "default".into(),
@@ -150,6 +165,17 @@ pub fn load_module(
         false,
     ));
     host.loading = true;
+    host.server_version = server_version;
+    let (old_commands, old_types): (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<u64>,
+    ) = {
+        let reg = registry().lock().unwrap();
+        (
+            reg.commands.keys().cloned().collect(),
+            reg.types.keys().cloned().collect(),
+        )
+    };
     for (k, v) in configs {
         crate::registry().lock().unwrap().configs.insert(k, v);
     }
@@ -164,17 +190,37 @@ pub fn load_module(
         unsafe { std::mem::transmute(onload) };
     let rc = unsafe { f(ctx, argv_ptr, args.len() as c_int) };
     drop_ctx(ctx);
+    let rollback = |name: &str| {
+        let mut reg = registry().lock().unwrap();
+        let removed: Vec<String> = reg
+            .commands
+            .iter()
+            .filter(|(k, c)| !old_commands.contains(*k) && !name.is_empty() && c.module == name)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in removed {
+            reg.commands.remove(&k);
+            rr_engine::Acl::unregister_command(&k);
+            rr_commands::unregister_module_command(&k);
+        }
+        reg.types
+            .retain(|k, t| old_types.contains(k) || (!name.is_empty() && t.module != name));
+        ANY_COMMANDS.store(!reg.commands.is_empty(), Ordering::Release);
+    };
     if rc != 0 {
+        rollback(&host.module);
         unsafe { dlclose(handle) };
         return Err("module OnLoad returned an error".into());
     }
     let name = host.module.clone();
     if name.is_empty() {
+        rollback("");
         unsafe { dlclose(handle) };
         return Err("module did not set its name".into());
     }
     let mut reg = registry().lock().unwrap();
     if reg.modules.contains_key(&name) {
+        rollback(&name);
         unsafe { dlclose(handle) };
         return Err(format!("module '{name}' already loaded"));
     }
@@ -194,7 +240,7 @@ pub fn load_module(
         name.clone(),
         LoadedModule {
             name: name.clone(),
-            ver: host_ver(),
+            ver: host.module_ver,
             path: resolved,
             args,
             handle,
@@ -203,10 +249,6 @@ pub fn load_module(
         },
     );
     Ok(name)
-}
-fn host_ver() -> i32 {
-    // Module version is tracked via SetModuleAttribs through the loaded map.
-    1
 }
 
 pub fn unload_module(name: &str) -> Result<(), String> {
@@ -217,11 +259,14 @@ pub fn unload_module(name: &str) -> Result<(), String> {
         };
         for c in &m.commands {
             reg.commands.remove(c);
+            rr_engine::Acl::unregister_command(c);
+            rr_commands::unregister_module_command(c);
         }
         for t in &m.types {
             reg.types.remove(t);
             reg.type_ptrs.remove(t);
         }
+        ANY_COMMANDS.store(!reg.commands.is_empty(), Ordering::Release);
         (m.handle, m.commands.len(), m.types.len(), true)
     };
     let _ = (cmds, types);
@@ -271,6 +316,7 @@ pub fn dispatch(
     user: &str,
     db: u8,
     resp3: bool,
+    client_id: u64,
     args: &[Vec<u8>],
 ) -> Option<Reply> {
     if !ANY_COMMANDS.load(Ordering::Acquire) {
@@ -300,6 +346,9 @@ pub fn dispatch(
     let argc = strings.len() as c_int;
     let reply = engine.run_with(user, db, move |dataset, t| {
         let mut host = Box::new(HostCtx::new(module, user.to_string(), acl, resp3));
+        host.server_version = version_number(engine.compat().as_str());
+        SERVER_VERSION.store(host.server_version, Ordering::Release);
+        host.client_id = client_id;
         host.dataset = Some(unsafe {
             std::mem::transmute::<
                 &mut dyn rr_commands::Dataset,
@@ -335,8 +384,17 @@ pub extern "C" fn RedisModule_GetApi(name: *const c_char, out: *mut *mut c_void)
         1
     }
 }
-pub fn set_module_attribs(host: &mut HostCtx, name: &str) {
+pub fn set_module_attribs(host: &mut HostCtx, name: &str, ver: i32, apiver: i32) {
     host.module = name.to_string();
+    host.module_ver = ver;
+    host.module_apiver = apiver;
+}
+pub fn version_number(version: &str) -> i32 {
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    let major = parts.next().unwrap_or(0) as i32;
+    let minor = parts.next().unwrap_or(0) as i32;
+    let patch = parts.next().unwrap_or(0) as i32;
+    (major << 16) | (minor << 8) | patch
 }
 pub fn create_command(
     ctx: &mut HostCtx,
@@ -353,6 +411,8 @@ pub fn create_command(
         return 1;
     }
     ANY_COMMANDS.store(true, Ordering::Release);
+    rr_engine::Acl::register_command(name);
+    rr_commands::register_module_command(name, flags, firstkey, lastkey, keystep);
     reg.commands.insert(
         name.to_ascii_lowercase(),
         CommandEntry {

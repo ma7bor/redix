@@ -42,6 +42,7 @@ fn escape_string(s: &[u8], out: &mut String) {
     for ch in text.chars() {
         match ch {
             '"' => out.push_str("\\\""),
+            '/' => out.push_str("\\/"),
             '\\' => out.push_str("\\\\"),
             '\u{08}' => out.push_str("\\b"),
             '\u{0c}' => out.push_str("\\f"),

@@ -201,17 +201,26 @@ impl<B: Backend> Session<B> {
                         return R::err("NOPROTO unsupported protocol version");
                     }
                 }
+                let mut new_name: Option<Vec<u8>> = None;
                 while i < len {
                     if a[i].eq_ignore_ascii_case(b"AUTH") && i + 2 < len {
                         i += 3;
                     } else if a[i].eq_ignore_ascii_case(b"SETNAME") && i + 1 < len {
-                        self.name = Some(a[i + 1].clone());
+                        if a[i + 1].iter().any(|c| c.is_ascii_whitespace() || *c == 0) {
+                            return R::err(
+                                "ERR Client names cannot contain spaces, newlines or special characters.",
+                            );
+                        }
+                        new_name = Some(a[i + 1].clone());
                         i += 2;
                     } else {
                         return R::err("ERR syntax error");
                     }
                 }
                 self.protocol = ver;
+                if new_name.is_some() {
+                    self.name = new_name;
+                }
                 R::Map(vec![
                     R::bulk("server"),
                     R::bulk("rusty-redis"),

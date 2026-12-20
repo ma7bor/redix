@@ -151,6 +151,62 @@ fn bulk_arg(b: &[u8], p: usize) -> Option<(&[u8], usize)> {
     }
     Some((&b[q..end], end2))
 }
+/// Canonical, complete plain GET/SET frames, for zero-allocation hot loops.
+#[derive(Debug, Clone, Copy)]
+pub enum FastFrame<'a> {
+    Get {
+        key: &'a [u8],
+        next: usize,
+    },
+    Set {
+        key: &'a [u8],
+        value: &'a [u8],
+        next: usize,
+    },
+}
+/// Parse the exact canonical `*2 GET` / `*3 SET` bulk-array form. Any
+/// variation or partial frame returns `None` so the generic parser keeps
+/// ownership of protocol errors and edge cases.
+#[inline(always)]
+pub fn parse_fast_get_set<'a>(buf: &'a [u8], start: usize) -> Option<FastFrame<'a>> {
+    let b = buf.get(start..)?;
+    if b.len() < 13
+        || b[0] != b'*'
+        || b[2] != b'\r'
+        || b[3] != b'\n'
+        || b[4] != b'$'
+        || b[5] != b'3'
+        || b[6] != b'\r'
+        || b[7] != b'\n'
+        || b[11] != b'\r'
+        || b[12] != b'\n'
+    {
+        return None;
+    }
+    if b[1] == b'2' && b[8] == b'G' && b[9] == b'E' && b[10] == b'T' {
+        let (key, p) = bulk_arg(b, 13)?;
+        if 3usize.checked_add(key.len())? > 16 * 1024 * 1024 {
+            return None;
+        }
+        return Some(FastFrame::Get {
+            key,
+            next: start + p,
+        });
+    }
+    if b[1] == b'3' && b[8] == b'S' && b[9] == b'E' && b[10] == b'T' {
+        let (key, p) = bulk_arg(b, 13)?;
+        let (value, p) = bulk_arg(b, p)?;
+        if 3usize.checked_add(key.len())?.checked_add(value.len())? > 16 * 1024 * 1024 {
+            return None;
+        }
+        return Some(FastFrame::Set {
+            key,
+            value,
+            next: start + p,
+        });
+    }
+    None
+}
 /// Try to parse the common complete `*1..3` bulk-array form with CRLF
 /// terminators into a borrowed frame. Returns `None` for any other shape,
 /// fragmentation, or protocol edge case; the caller then uses the full parser
@@ -295,28 +351,57 @@ fn write_u64(w: &mut impl Write, n: u64) -> io::Result<()> {
     let mut buf = [0u8; 20];
     w.write_all(digits(n, &mut buf))
 }
-/// Append one RESP bulk string to an in-memory output buffer without an
-/// intermediate Reply. Used by zero-copy request fast paths.
-#[inline(always)]
-pub fn write_bulk_header(out: &mut Vec<u8>, len: usize) {
+#[inline(never)]
+fn fill_bulk_header_large(len: usize, hdr: &mut [u8; 24]) -> usize {
     let mut dbuf = [0u8; 20];
     let ds = digits(len as u64, &mut dbuf);
-    let mut hdr = [0u8; 23];
-    hdr[0] = b'$';
     let dlen = ds.len();
     hdr[1..1 + dlen].copy_from_slice(ds);
     hdr[1 + dlen] = b'\r';
     hdr[2 + dlen] = b'\n';
-    let hlen = 3 + dlen;
-    out.reserve(hlen + 2);
-    for &byte in &hdr[..hlen] {
-        out.push(byte);
+    3 + dlen
+}
+#[inline(always)]
+fn bulk_header(len: usize, hdr: &mut [u8; 24]) -> usize {
+    hdr[0] = b'$';
+    if len < 10 {
+        hdr[1] = b'0' + len as u8;
+        hdr[2] = b'\r';
+        hdr[3] = b'\n';
+        return 4;
     }
+    if len < 100 {
+        hdr[1] = b'0' + (len / 10) as u8;
+        hdr[2] = b'0' + (len % 10) as u8;
+        hdr[3] = b'\r';
+        hdr[4] = b'\n';
+        return 5;
+    }
+    if len < 1000 {
+        hdr[1] = b'0' + (len / 100) as u8;
+        hdr[2] = b'0' + (len / 10 % 10) as u8;
+        hdr[3] = b'0' + (len % 10) as u8;
+        hdr[4] = b'\r';
+        hdr[5] = b'\n';
+        return 6;
+    }
+    fill_bulk_header_large(len, hdr)
+}
+/// Append one RESP bulk string to an in-memory output buffer without an
+/// intermediate Reply. Used by zero-copy request fast paths.
+#[inline(always)]
+pub fn write_bulk_header(out: &mut Vec<u8>, len: usize) {
+    let mut hdr = [0u8; 24];
+    let hlen = bulk_header(len, &mut hdr);
+    out.extend_from_slice(&hdr[..hlen]);
 }
 #[inline(always)]
 pub fn write_bulk(out: &mut Vec<u8>, bytes: &[u8]) {
-    write_bulk_header(out, bytes.len());
-    rr_kernel::extend_bytes(out, bytes);
+    let mut hdr = [0u8; 24];
+    let hlen = bulk_header(bytes.len(), &mut hdr);
+    out.reserve(hlen + bytes.len() + 2);
+    out.extend_from_slice(&hdr[..hlen]);
+    out.extend_from_slice(bytes);
     out.extend_from_slice(b"\r\n");
 }
 pub fn write(w: &mut impl Write, p: Protocol, r: &Reply) -> io::Result<()> {

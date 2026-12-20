@@ -201,6 +201,8 @@ impl Denial {
                 self.detail.clone().unwrap_or_default()
             )),
             "key" => Reply::err("NOPERM No permissions to access a key"),
+            "channel" => Reply::err("NOPERM No permissions to access a channel"),
+            "sort" => Reply::Error(self.detail.clone().unwrap_or_else(|| "ERR NOPERM".into())),
             _ => Reply::err("NOPERM No permissions to access a channel"),
         }
     }
@@ -277,6 +279,15 @@ impl Acl {
                 detail: Some(format!("User {user} is disabled")),
             });
         }
+        self.check_user_perms(u, op, true)
+    }
+    fn check_user_perms(
+        &self,
+        u: &selector::User,
+        op: &Op,
+        dynamic_keys: bool,
+    ) -> Result<(), Denial> {
+        let user = u.name.as_str();
         let lc = op.name.to_ascii_lowercase();
         let sub = if subcommand_of(&lc) {
             op.args
@@ -306,10 +317,8 @@ impl Acl {
             let key = keys
                 .iter()
                 .find(|(k, r, w)| {
-                    k == &denied
-                        || !u.iter_selectors().any(|s| {
-                            s.allows_command(&lc, sub.as_deref()) && s.allows_key(k, *r, *w)
-                        })
+                    !u.iter_selectors()
+                        .any(|s| s.allows_command(&lc, sub.as_deref()) && s.allows_key(k, *r, *w))
                 })
                 .map(|(k, _, _)| k.clone())
                 .unwrap_or(denied);
@@ -334,10 +343,93 @@ impl Acl {
                 .unwrap_or_else(|| channels[0].clone());
             return Err(Denial::channel(user, &denied));
         }
+        if dynamic_keys && matches!(lc.as_str(), "sort" | "sort_ro") {
+            let mut option: Option<&'static str> = None;
+            let mut i = 1;
+            while i + 1 < op.args.len() {
+                let is_by = op.args[i].eq_ignore_ascii_case(b"BY");
+                let is_get = op.args[i].eq_ignore_ascii_case(b"GET");
+                if (is_by || is_get) && !op.args[i + 1].eq_ignore_ascii_case(b"nosort") {
+                    let name = if is_by { "BY" } else { "GET" };
+                    if !u.iter_selectors().any(|s| {
+                        s.allows_command(&lc, sub.as_deref())
+                            && s.allows_keys(&keys).is_none()
+                            && s.has_unrestricted_key_access(true, false)
+                    }) {
+                        option = Some(name);
+                        break;
+                    }
+                }
+                i += 2;
+            }
+            if let Some(opt) = option {
+                return Err(Denial {
+                    reason: "sort",
+                    object: op.name.to_ascii_lowercase().into_bytes(),
+                    context: String::new(),
+                    detail: Some(format!(
+                        "ERR {opt} option of SORT denied due to insufficient ACL permissions."
+                    )),
+                });
+            }
+        }
         Ok(())
     }
     pub fn check_op(&self, user: &str, op: &Op) -> Result<(), Denial> {
         self.check_op_inner(user, op)
+    }
+    /// Check ACL permissions for a raw command invocation from
+    /// `redis.acl_check_cmd()`. Command arity is checked by the caller when it
+    /// actually executes; Redis reports permission without rejecting partial
+    /// argument lists here.
+    pub(crate) fn check_script_cmd(&self, user: &str, args: &[Vec<u8>]) -> Result<bool, Reply> {
+        let Some(first) = args.first() else {
+            return Err(err("ERR Invalid command passed to redis.acl_check_cmd()"));
+        };
+        let lc = String::from_utf8_lossy(first).to_ascii_lowercase();
+        if lc.is_empty() || !Self::known(&lc) {
+            return Err(err("ERR Invalid command passed to redis.acl_check_cmd()"));
+        }
+        let op = Op {
+            name: lc.to_ascii_uppercase(),
+            args: args[1..].to_vec(),
+        };
+        Ok(self.check_op_inner(user, &op).is_ok())
+    }
+    pub fn user_active(&self, user: &str) -> bool {
+        let st = self.state.lock().unwrap();
+        st.users.get(user).is_some_and(|u| u.enabled)
+    }
+    pub fn subscriptions_allowed(
+        &self,
+        user: &str,
+        channels: &std::collections::BTreeSet<Vec<u8>>,
+        patterns: &std::collections::BTreeSet<Vec<u8>>,
+    ) -> bool {
+        let st = self.state.lock().unwrap();
+        let Some(u) = st.users.get(user) else {
+            return false;
+        };
+        if !u.enabled {
+            return false;
+        }
+        for ch in channels {
+            if !u
+                .iter_selectors()
+                .any(|s| s.allows_command("subscribe", None) && s.allows_channel(ch))
+            {
+                return false;
+            }
+        }
+        for pat in patterns {
+            if !u
+                .iter_selectors()
+                .any(|s| s.allows_command("psubscribe", None) && s.allows_channel(pat))
+            {
+                return false;
+            }
+        }
+        true
     }
     pub fn is_unrestricted(&self, user: &str) -> bool {
         let st = self.state.lock().unwrap();
@@ -396,6 +488,10 @@ impl Acl {
         let mut i = 0;
         while i < tokens.len() {
             let t = &tokens[i];
+            if t.is_empty() {
+                i += 1;
+                continue;
+            }
             if t.starts_with('(') {
                 let mut joined = t.clone();
                 while !joined.ends_with(')') && i + 1 < tokens.len() {
@@ -485,12 +581,17 @@ impl Acl {
                 "ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?",
             ));
         }
-        if !u.enabled || u.nopass || !u.passwords.contains(&hash_password(password)) {
+        if !u.enabled {
             return Err(err(
                 "WRONGPASS invalid username-password pair or user is disabled.",
             ));
         }
-        Ok(u.name.clone())
+        if u.nopass || u.passwords.contains(&hash_password(password)) {
+            return Ok(u.name.clone());
+        }
+        Err(err(
+            "WRONGPASS invalid username-password pair or user is disabled.",
+        ))
     }
     pub fn default_nopass(&self) -> bool {
         self.state
@@ -597,7 +698,15 @@ impl Acl {
         }
     }
     pub fn dryrun(&self, user: &str, op: &Op) -> Reply {
-        match self.check_op_inner(user, op) {
+        let lc = op.name.to_ascii_lowercase();
+        if !Self::known(&lc) {
+            return Reply::Error(format!("ERR Command '{lc}' not found"));
+        }
+        let st = self.state.lock().unwrap();
+        let Some(u) = st.users.get(user) else {
+            return Reply::Error(format!("ERR User '{user}' not found"));
+        };
+        match self.check_user_perms(u, op, false) {
             Ok(()) => Reply::Status("OK"),
             Err(d) => d.dryrun(),
         }
@@ -631,6 +740,12 @@ impl Acl {
     }
     pub fn known(cmd: &str) -> bool {
         known_command(cmd)
+    }
+    pub fn register_command(cmd: &str) {
+        commands::register_dynamic_command(cmd);
+    }
+    pub fn unregister_command(cmd: &str) {
+        commands::unregister_dynamic_command(cmd);
     }
     pub fn all_commands() -> &'static [&'static str] {
         ALL_COMMANDS
