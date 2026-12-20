@@ -1,7 +1,7 @@
 use rr_keyspace::{Data, Entry, Store};
 
 fn string_entry(value: &[u8], deadline: Option<i64>) -> Entry {
-    Entry::with_deadline(Data::String(value.to_vec()), deadline)
+    Entry::with_deadline(Data::String(value.to_vec().into()), deadline)
 }
 
 #[test]

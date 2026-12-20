@@ -669,7 +669,7 @@ impl Op {
                         Some(Entry {
                             data: Data::String(v),
                             ..
-                        }) => Reply::Bulk(v.clone()),
+                        }) => Reply::Bulk(v.to_vec()),
                         _ => Reply::Null,
                     })
                     .collect(),
@@ -679,7 +679,7 @@ impl Op {
                     return Ok(Reply::Int(0));
                 }
                 for kv in a.chunks_exact(2) {
-                    s.put(&kv[0], Some(Entry::new(Data::String(kv[1].clone()))))
+                    s.put(&kv[0], Some(Entry::new(Data::String(kv[1].clone().into()))))
                 }
                 if name == "MSET" { OK } else { Reply::Int(1) }
             }

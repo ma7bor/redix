@@ -101,55 +101,105 @@ impl<'a> SmallFrame<'a> {
         self.args().iter().map(|arg| arg.to_vec()).collect()
     }
 }
+const MAX_BULK: usize = 16 * 1024 * 1024;
 #[inline(always)]
-fn bulk_arg(b: &[u8], p: usize) -> Option<(&[u8], usize)> {
-    if p >= b.len() || b[p] != b'$' {
-        return None;
-    }
-    let mut q = p + 1;
-    if q >= b.len() {
-        return None;
-    }
-    let first = b[q];
-    q += 1;
-    let len = if first == b'0' {
-        if q + 1 >= b.len() || b[q] != b'\r' || b[q + 1] != b'\n' {
-            return None;
-        }
-        q += 2;
-        0usize
-    } else if (b'1'..=b'9').contains(&first) {
-        let mut len = (first - b'0') as usize;
-        loop {
-            if q >= b.len() {
-                return None;
-            }
-            let d = b[q];
-            if d == b'\r' {
-                if q + 1 >= b.len() || b[q + 1] != b'\n' {
-                    return None;
-                }
-                q += 2;
-                break len;
-            }
-            if !d.is_ascii_digit() {
-                return None;
-            }
-            len = len.checked_mul(10)?.checked_add((d - b'0') as usize)?;
-            if len > 16 * 1024 * 1024 {
-                return None;
-            }
-            q += 1;
-        }
-    } else {
-        return None;
-    };
-    let end = q.checked_add(len)?;
+fn bulk_finish(b: &[u8], start: usize, len: usize) -> Option<(&[u8], usize)> {
+    let end = start.checked_add(len)?;
     let end2 = end.checked_add(2)?;
     if end2 > b.len() || b[end] != b'\r' || b[end + 1] != b'\n' {
         return None;
     }
-    Some((&b[q..end], end2))
+    Some((&b[start..end], end2))
+}
+#[inline(never)]
+fn bulk_long(mut i: usize, b: &[u8], mut len: usize, mut digits: usize) -> Option<(&[u8], usize)> {
+    loop {
+        let d = *b.get(i)?;
+        if d == b'\r' {
+            if b.get(i + 1) != Some(&b'\n') {
+                return None;
+            }
+            return bulk_finish(b, i + 2, len);
+        }
+        if !d.is_ascii_digit() || digits >= 8 {
+            return None;
+        }
+        len = len.checked_mul(10)?.checked_add((d - b'0') as usize)?;
+        if len > MAX_BULK {
+            return None;
+        }
+        digits += 1;
+        i += 1;
+    }
+}
+#[inline(never)]
+fn fast_bulk_fallback(b: &[u8], p: usize) -> Option<(&[u8], usize)> {
+    bulk_arg(b, p)
+}
+#[inline(always)]
+fn fast_bulk(b: &[u8], p: usize) -> Option<(&[u8], usize)> {
+    let s = b.get(p..)?;
+    if s.len() >= 5 && s[0] == b'$' {
+        let d0 = s[1];
+        let d1 = s[2];
+        if (b'1'..=b'9').contains(&d0) && d1.is_ascii_digit() && s[3] == b'\r' && s[4] == b'\n' {
+            let len = (d0 - b'0') as usize * 10 + (d1 - b'0') as usize;
+            if len > MAX_BULK {
+                return None;
+            }
+            let body_end = 5 + len;
+            if s.len() < body_end + 2 {
+                return None;
+            }
+            if s[body_end] != b'\r' || s[body_end + 1] != b'\n' {
+                return None;
+            }
+            return Some((&s[5..body_end], p + body_end + 2));
+        }
+    }
+    fast_bulk_fallback(b, p)
+}
+#[inline(always)]
+fn bulk_arg(b: &[u8], p: usize) -> Option<(&[u8], usize)> {
+    if b.get(p) != Some(&b'$') {
+        return None;
+    }
+    let q = p + 1;
+    let first = *b.get(q)?;
+    if first == b'0' {
+        if b.get(q + 1) != Some(&b'\r') || b.get(q + 2) != Some(&b'\n') {
+            return None;
+        }
+        return bulk_finish(b, q + 3, 0);
+    }
+    if !(b'1'..=b'9').contains(&first) {
+        return None;
+    }
+    let mut len = (first - b'0') as usize;
+    let mut i = q + 1;
+    let d1 = *b.get(i)?;
+    if d1 == b'\r' {
+        if b.get(i + 1) != Some(&b'\n') {
+            return None;
+        }
+        return bulk_finish(b, i + 2, len);
+    }
+    if !d1.is_ascii_digit() {
+        return None;
+    }
+    len = len * 10 + (d1 - b'0') as usize;
+    i += 1;
+    let d2 = *b.get(i)?;
+    if d2 == b'\r' {
+        if b.get(i + 1) != Some(&b'\n') {
+            return None;
+        }
+        return bulk_finish(b, i + 2, len);
+    }
+    if d2.is_ascii_digit() {
+        return bulk_long(i, b, len, 2);
+    }
+    None
 }
 /// Canonical, complete plain GET/SET frames, for zero-allocation hot loops.
 #[derive(Debug, Clone, Copy)]
@@ -170,42 +220,43 @@ pub enum FastFrame<'a> {
 #[inline(always)]
 pub fn parse_fast_get_set<'a>(buf: &'a [u8], start: usize) -> Option<FastFrame<'a>> {
     let b = buf.get(start..)?;
-    if b.len() < 13
-        || b[0] != b'*'
-        || b[2] != b'\r'
-        || b[3] != b'\n'
-        || b[4] != b'$'
-        || b[5] != b'3'
-        || b[6] != b'\r'
-        || b[7] != b'\n'
-        || b[11] != b'\r'
-        || b[12] != b'\n'
-    {
+    if b.len() < 19 {
         return None;
     }
-    if b[1] == b'2' && b[8] == b'G' && b[9] == b'E' && b[10] == b'T' {
-        let (key, p) = bulk_arg(b, 13)?;
-        if 3usize.checked_add(key.len())? > 16 * 1024 * 1024 {
-            return None;
-        }
-        return Some(FastFrame::Get {
-            key,
-            next: start + p,
-        });
+    let head = u64::from_le_bytes(b[..8].try_into().ok()?);
+    const EXPECT_HEAD: u64 = u64::from_le_bytes(*b"*\0\r\n$3\r\n");
+    if head & !0xFF00 != EXPECT_HEAD {
+        return None;
     }
-    if b[1] == b'3' && b[8] == b'S' && b[9] == b'E' && b[10] == b'T' {
-        let (key, p) = bulk_arg(b, 13)?;
-        let (value, p) = bulk_arg(b, p)?;
-        if 3usize.checked_add(key.len())?.checked_add(value.len())? > 16 * 1024 * 1024 {
-            return None;
-        }
-        return Some(FastFrame::Set {
-            key,
-            value,
-            next: start + p,
-        });
+    let command = u32::from_le_bytes(b[8..12].try_into().ok()?);
+    if b[12] != b'\n' {
+        return None;
     }
-    None
+    match (b[1], command) {
+        (b'2', c) if c == u32::from_le_bytes(*b"GET\r") => {
+            let (key, p) = fast_bulk(b, 13)?;
+            if key.len() > MAX_BULK - 3 {
+                return None;
+            }
+            Some(FastFrame::Get {
+                key,
+                next: start + p,
+            })
+        }
+        (b'3', c) if c == u32::from_le_bytes(*b"SET\r") => {
+            let (key, p) = fast_bulk(b, 13)?;
+            let (value, p) = fast_bulk(b, p)?;
+            if key.len() + value.len() > MAX_BULK - 3 {
+                return None;
+            }
+            Some(FastFrame::Set {
+                key,
+                value,
+                next: start + p,
+            })
+        }
+        _ => None,
+    }
 }
 /// Try to parse the common complete `*1..3` bulk-array form with CRLF
 /// terminators into a borrowed frame. Returns `None` for any other shape,
@@ -362,48 +413,45 @@ fn fill_bulk_header_large(len: usize, hdr: &mut [u8; 24]) -> usize {
     3 + dlen
 }
 #[inline(always)]
-fn bulk_header(len: usize, hdr: &mut [u8; 24]) -> usize {
-    hdr[0] = b'$';
+fn push_bulk_header(out: &mut Vec<u8>, len: usize) {
     if len < 10 {
-        hdr[1] = b'0' + len as u8;
-        hdr[2] = b'\r';
-        hdr[3] = b'\n';
-        return 4;
+        out.extend_from_slice(&[b'$', b'0' + len as u8, b'\r', b'\n']);
+    } else if len < 100 {
+        out.extend_from_slice(&[
+            b'$',
+            b'0' + (len / 10) as u8,
+            b'0' + (len % 10) as u8,
+            b'\r',
+            b'\n',
+        ]);
+    } else if len < 1000 {
+        out.extend_from_slice(&[
+            b'$',
+            b'0' + (len / 100) as u8,
+            b'0' + (len / 10 % 10) as u8,
+            b'0' + (len % 10) as u8,
+            b'\r',
+            b'\n',
+        ]);
+    } else {
+        let mut hdr = [0u8; 24];
+        let n = fill_bulk_header_large(len, &mut hdr);
+        out.extend_from_slice(&hdr[..n]);
     }
-    if len < 100 {
-        hdr[1] = b'0' + (len / 10) as u8;
-        hdr[2] = b'0' + (len % 10) as u8;
-        hdr[3] = b'\r';
-        hdr[4] = b'\n';
-        return 5;
-    }
-    if len < 1000 {
-        hdr[1] = b'0' + (len / 100) as u8;
-        hdr[2] = b'0' + (len / 10 % 10) as u8;
-        hdr[3] = b'0' + (len % 10) as u8;
-        hdr[4] = b'\r';
-        hdr[5] = b'\n';
-        return 6;
-    }
-    fill_bulk_header_large(len, hdr)
 }
 /// Append one RESP bulk string to an in-memory output buffer without an
 /// intermediate Reply. Used by zero-copy request fast paths.
 #[inline(always)]
 pub fn write_bulk_header(out: &mut Vec<u8>, len: usize) {
-    let mut hdr = [0u8; 24];
-    let hlen = bulk_header(len, &mut hdr);
-    out.extend_from_slice(&hdr[..hlen]);
+    push_bulk_header(out, len);
 }
 #[inline(always)]
 pub fn write_bulk(out: &mut Vec<u8>, bytes: &[u8]) {
-    let mut hdr = [0u8; 24];
-    let hlen = bulk_header(bytes.len(), &mut hdr);
-    out.reserve(hlen + bytes.len() + 2);
-    out.extend_from_slice(&hdr[..hlen]);
-    out.extend_from_slice(bytes);
+    push_bulk_header(out, bytes.len());
+    rr_kernel::extend_bytes(out, bytes);
     out.extend_from_slice(b"\r\n");
 }
+
 pub fn write(w: &mut impl Write, p: Protocol, r: &Reply) -> io::Result<()> {
     use Reply::*;
     let three = matches!(p, Protocol::Resp3);

@@ -183,7 +183,7 @@ fn decode_plain(tag: u8, r: &mut &[u8]) -> io::Result<DecodedObject> {
         n
     };
     let data = match tag {
-        0 => Data::String(string(r)?),
+        0 => Data::String(string(r)?.into()),
         1 => Data::List((0..n).map(|_| string(r)).collect::<io::Result<_>>()?),
         2 => Data::Set((0..n).map(|_| string(r)).collect::<io::Result<_>>()?),
         4 => Data::Hash(
@@ -306,7 +306,7 @@ fn decode_set_ttl(tag: u8, r: &mut &[u8]) -> io::Result<DecodedObject> {
 
 pub(crate) fn encode(data: &Data, ttls: &BTreeMap<Vec<u8>, i64>, v: &mut Vec<u8>) {
     match data {
-        Data::String(b) => bytes(v, b),
+        Data::String(b) => bytes(v, b.as_slice()),
         Data::List(l) => {
             size(v, l.len());
             for x in l {

@@ -52,12 +52,15 @@ fn load(s: &mut (impl Dataset + ?Sized), k: &[u8]) -> Result<(StreamData, Option
             data: Data::Stream(st),
             deadline,
             ..
-        }) => Ok((st, deadline, true)),
+        }) => Ok((*st, deadline, true)),
         _ => Err(R::err(WRONG)),
     }
 }
 fn save(s: &mut (impl Dataset + ?Sized), k: &[u8], st: StreamData, deadline: Option<i64>) {
-    s.put(k, Some(Entry::with_deadline(Data::Stream(st), deadline)))
+    s.put(
+        k,
+        Some(Entry::with_deadline(Data::Stream(Box::new(st)), deadline)),
+    )
 }
 fn entry_reply(id: StreamId, fields: &[(Vec<u8>, Vec<u8>)]) -> R {
     let mut arr = vec![R::Bulk(fmt_id(id))];

@@ -361,14 +361,14 @@ pub(crate) fn decode(tag: u8, r: &mut &[u8]) -> io::Result<Data> {
         let _added = count(r)?;
         let _dups = count(r)?;
     }
-    Ok(Data::Stream(StreamData {
+    Ok(Data::Stream(Box::new(StreamData {
         entries,
         last_id,
         max_deleted_id,
         entries_added,
         groups,
         ..StreamData::default()
-    }))
+    })))
 }
 
 pub(crate) fn encode(st: &StreamData, v: &mut Vec<u8>) {

@@ -1,3 +1,4 @@
+use crate::SmallBytes;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -77,12 +78,12 @@ pub enum ArrayValue {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Data {
-    String(Bytes),
+    String(SmallBytes),
     List(VecDeque<Bytes>),
     Hash(BTreeMap<Bytes, Bytes>),
     Set(BTreeSet<Bytes>),
     Zset(BTreeMap<Bytes, f64>),
-    Stream(StreamData),
+    Stream(Box<StreamData>),
     Array(ArrayData),
     Gcra(u64),
     Bitmap { byte_len: u64, payload: Vec<u8> },
@@ -270,17 +271,15 @@ impl Store {
         }
     }
     #[inline(always)]
-    fn overwrite_string(existing: &mut Bytes, value: &[u8]) {
-        existing.clear();
-        existing.reserve(value.len());
-        rr_kernel::extend_bytes(existing, value);
+    fn overwrite_string(existing: &mut SmallBytes, value: &[u8]) {
+        existing.overwrite(value);
     }
     #[inline(always)]
     pub fn replace_string_hashed(&mut self, db: u8, key: &[u8], value: &[u8], hash: u64) {
         if self.watches.is_empty()
             && value.len() < rr_kernel::SHARED_REPLY_MIN
-            && let Some(pos) = self.values.find(db, key, hash)
-            && let Some(entry) = self.values.slot_mut(pos).entry.get_mut()
+            && let Some(slot) = self.values.find_slot_mut(db, key, hash)
+            && let Some(entry) = slot.entry.get_mut()
             && entry.deadline.is_none()
             && entry.field_ttls.is_empty()
             && entry.attrs.is_empty()
@@ -326,13 +325,13 @@ impl Store {
             }
             let mut data = Vec::with_capacity(value.len());
             rr_kernel::extend_bytes(&mut data, value);
-            slot.entry = EntryRef::new(Entry::new(Data::String(data)));
+            slot.entry = EntryRef::new(Entry::new(Data::String(data.into())));
         } else {
             let mut data = Vec::with_capacity(value.len());
             rr_kernel::extend_bytes(&mut data, value);
             self.values.insert_new_owned(
                 (db, key.to_vec()),
-                EntryRef::new(Entry::new(Data::String(data))),
+                EntryRef::new(Entry::new(Data::String(data.into()))),
                 hash,
             );
         }
@@ -360,7 +359,8 @@ impl<'a> EntryLookup<'a> {
             Self::Shared(entry) => entry,
         }
     }
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub fn into_shared(self) -> Arc<Entry> {
         match self {
             Self::Shared(entry) => entry.clone(),
@@ -373,6 +373,7 @@ enum EntryRef {
     Inline(Box<Entry>),
     Shared(Arc<Entry>),
 }
+const _: () = assert!(std::mem::size_of::<EntryRef>() <= 32);
 impl EntryRef {
     #[inline]
     fn new(entry: Entry) -> Self {
@@ -398,17 +399,36 @@ impl EntryRef {
     }
 }
 #[derive(Clone)]
+#[repr(align(64))]
 struct Slot {
-    hash: u64,
     key: Id,
     entry: EntryRef,
+    short_key: [u8; 16],
+}
+#[inline(always)]
+fn slot_key_eq(slot: &Slot, key: &[u8]) -> bool {
+    let stored = &slot.key.1;
+    if stored.len() != key.len() {
+        return false;
+    }
+    if key.len() == 16 {
+        let a = u64::from_ne_bytes(slot.short_key[..8].try_into().unwrap());
+        let b = u64::from_ne_bytes(slot.short_key[8..].try_into().unwrap());
+        let x = u64::from_ne_bytes(key[..8].try_into().unwrap());
+        let y = u64::from_ne_bytes(key[8..].try_into().unwrap());
+        return a == x && b == y;
+    }
+    bytes_eq(stored, key)
 }
 #[derive(Clone)]
+#[repr(align(64))]
 enum Cell {
     Empty,
     Deleted,
     Occupied(Slot),
 }
+const _: () = assert!(std::mem::size_of::<Slot>() == 64);
+const _: () = assert!(std::mem::size_of::<Cell>() == 64);
 const PAGE_MIN: usize = 8;
 #[inline(always)]
 fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
@@ -442,7 +462,30 @@ pub(crate) struct Page {
     tombstones: usize,
 }
 impl Page {
-    #[inline]
+    #[inline(always)]
+    fn find_slot_mut(&mut self, db: u8, key: &[u8], hash: u64) -> Option<&mut Slot> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        let mask = self.cells.len() - 1;
+        let mut i = (hash >> 32) as usize & mask;
+        let pos = loop {
+            match &self.cells[i] {
+                Cell::Empty => return None,
+                Cell::Deleted => {}
+                Cell::Occupied(slot) if slot.key.0 == db && slot_key_eq(slot, key) => {
+                    break i;
+                }
+                Cell::Occupied(_) => {}
+            }
+            i = (i + 1) & mask;
+        };
+        match &mut self.cells[pos] {
+            Cell::Occupied(slot) => Some(slot),
+            _ => unreachable!(),
+        }
+    }
+    #[inline(always)]
     fn find(&self, db: u8, key: &[u8], hash: u64) -> Option<usize> {
         if self.cells.is_empty() {
             return None;
@@ -453,9 +496,7 @@ impl Page {
             match &self.cells[i] {
                 Cell::Empty => return None,
                 Cell::Deleted => {}
-                Cell::Occupied(slot)
-                    if slot.hash == hash && slot.key.0 == db && bytes_eq(&slot.key.1, key) =>
-                {
+                Cell::Occupied(slot) if slot.key.0 == db && slot_key_eq(slot, key) => {
                     return Some(i);
                 }
                 Cell::Occupied(_) => {}
@@ -482,9 +523,7 @@ impl Page {
             match &self.cells[i] {
                 Cell::Empty => return None,
                 Cell::Deleted => {}
-                Cell::Occupied(slot)
-                    if slot.hash == hash && slot.key.0 == db && bytes_eq(&slot.key.1, key) =>
-                {
+                Cell::Occupied(slot) if slot.key.0 == db && slot_key_eq(slot, key) => {
                     return Some(slot);
                 }
                 Cell::Occupied(_) => {}
@@ -514,13 +553,14 @@ impl Page {
         self.tombstones = 0;
         for cell in old {
             if let Cell::Occupied(slot) = cell {
-                self.insert_no_grow(slot);
+                let hash = rr_kernel::key_hash(slot.key.0, &slot.key.1);
+                self.insert_no_grow(slot, hash);
             }
         }
     }
-    fn insert_no_grow(&mut self, slot: Slot) {
+    fn insert_no_grow(&mut self, slot: Slot, hash: u64) {
         let mask = self.cells.len() - 1;
-        let mut i = (slot.hash >> 32) as usize & mask;
+        let mut i = (hash >> 32) as usize & mask;
         loop {
             match &self.cells[i] {
                 Cell::Empty => {
@@ -554,11 +594,18 @@ impl Page {
     }
     fn insert_new_owned(&mut self, id: Id, entry: EntryRef, hash: u64) {
         self.ensure_capacity();
-        self.insert_no_grow(Slot {
+        let mut short_key = [0u8; 16];
+        if id.1.len() == 16 {
+            short_key.copy_from_slice(&id.1);
+        }
+        self.insert_no_grow(
+            Slot {
+                key: id,
+                entry,
+                short_key,
+            },
             hash,
-            key: id,
-            entry,
-        });
+        );
     }
     fn remove_owned(&mut self, id: &Id, hash: u64) -> Option<EntryRef> {
         let pos = self.find(id.0, &id.1, hash)?;

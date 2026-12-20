@@ -26,5 +26,7 @@ pub trait View {
 #[derive(Debug)]
 pub struct WrongType;
 
+mod bytes;
 mod store;
+pub use bytes::SmallBytes;
 pub use store::*;

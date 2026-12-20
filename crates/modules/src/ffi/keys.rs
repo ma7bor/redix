@@ -19,7 +19,7 @@ fn close_key_internal(k: &mut RKey) {
         && let Some(e) = &mut k.entry
         && let Data::String(b) = &mut e.data
     {
-        *b = k.dma.clone();
+        *b = k.dma.as_slice().into();
         k.dirty = true;
     }
     k.dma_active = false;
@@ -111,7 +111,7 @@ pub(crate) extern "C" fn rm_string_set(k: Key, s: Str) -> c_int {
     let data = with_string(s).map(|x| x.data.clone()).unwrap_or_default();
     let deadline = k.entry.as_ref().and_then(|e| e.deadline);
     k.entry = Some(Entry {
-        data: Data::String(data),
+        data: Data::String(data.into()),
         deadline,
         field_ttls: BTreeMap::new(),
         attrs: vec![],
@@ -131,7 +131,7 @@ pub(crate) extern "C" fn rm_string_dma(k: Key, len: *mut usize, _mode: c_int) ->
             Box::leak(b"\0".to_vec().into_boxed_slice()).as_mut_ptr() as *mut c_char
         }
         Some(Data::String(b)) => {
-            k.dma = b.clone();
+            k.dma = b.to_vec();
             k.dma_active = true;
             if k.dma.is_empty() {
                 k.dma.push(0);
@@ -159,7 +159,7 @@ pub(crate) extern "C" fn rm_string_truncate(k: Key, newlen: usize) -> c_int {
         }
         None => {
             k.entry = Some(Entry {
-                data: Data::String(vec![0; newlen]),
+                data: Data::String(vec![0; newlen].into()),
                 deadline,
                 field_ttls: BTreeMap::new(),
                 attrs: vec![],

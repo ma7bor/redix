@@ -246,7 +246,7 @@ fn lookup_pattern(s: &mut (impl Dataset + ?Sized), pattern: &[u8], elem: &[u8]) 
             Some(Entry {
                 data: Data::String(b),
                 ..
-            }) => Some(b),
+            }) => Some(b.to_vec()),
             _ => None,
         }
     }

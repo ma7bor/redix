@@ -31,7 +31,7 @@ fn load(s: &mut (impl Dataset + ?Sized), k: &[u8]) -> Result<(Vec<u8>, Option<i6
 fn save(s: &mut (impl Dataset + ?Sized), k: &[u8], regs: Vec<u8>, d: Option<i64>) {
     let mut b = MAGIC.to_vec();
     b.extend_from_slice(&regs);
-    s.put(k, Some(Entry::with_deadline(Data::String(b), d)));
+    s.put(k, Some(Entry::with_deadline(Data::String(b.into()), d)));
 }
 fn add(regs: &mut [u8], elem: &[u8]) -> bool {
     let h = mix(fnv(elem));

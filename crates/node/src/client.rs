@@ -13,17 +13,8 @@ use std::collections::BTreeSet;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[inline(always)]
-fn command3(bytes: &[u8], expected: [u8; 3]) -> bool {
-    if bytes.len() != 3 {
-        return false;
-    }
-    let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
-    let target = u32::from_le_bytes([expected[0], expected[1], expected[2], 0]);
-    (word & 0x00DF_DFDF) == target
-}
-#[inline(always)]
-fn write_fast_get(
+#[inline(never)]
+fn write_fast_get_cold(
     out: &mut rr_transport::Output,
     protocol: Protocol,
     read: rr_engine::FastRead<'_>,
@@ -49,6 +40,17 @@ fn write_fast_get(
                 .extend_from_slice(rr_commands::WRONGTYPE.as_bytes());
             out.bytes_mut().extend_from_slice(b"\r\n");
         }
+    }
+}
+#[inline(always)]
+fn write_fast_get(
+    out: &mut rr_transport::Output,
+    protocol: Protocol,
+    read: rr_engine::FastRead<'_>,
+) {
+    match read {
+        rr_engine::FastRead::String(value) => rr_resp::write_bulk(out.bytes_mut(), value),
+        other => write_fast_get_cold(out, protocol, other),
     }
 }
 fn upper_cow(b: &[u8]) -> Cow<'_, str> {
@@ -209,12 +211,6 @@ impl Client {
     }
 }
 
-impl Client {
-    #[inline]
-    fn fast_ready(&self) -> bool {
-        self.fast_ok && self.acl_gen == self.acl.generation()
-    }
-}
 impl Drop for Client {
     fn drop(&mut self) {
         self.admin.unregister_acl_client(self.id);
@@ -245,6 +241,7 @@ impl rr_transport::Client for Client {
         self.admin
             .register_acl_client(self.id, self.acl_state.clone());
     }
+    #[inline(never)]
     fn fast_requests(
         &mut self,
         buf: &[u8],
@@ -285,44 +282,6 @@ impl rr_transport::Client for Client {
             }
         }
         Ok((cursor != start).then_some(cursor))
-    }
-    fn request_frame(
-        &mut self,
-        frame: &rr_resp::SmallFrame<'_>,
-        p: &mut Protocol,
-        out: &mut rr_transport::Output,
-    ) -> io::Result<bool> {
-        let n = frame.len();
-        if n == 2 && frame.get(0).is_some_and(|c| command3(c, *b"GET")) && self.fast_ready() {
-            let key = frame.get(1).unwrap();
-            let db = self.session.db();
-            let protocol = *p;
-            let handled = self
-                .session
-                .backend()
-                .conn
-                .try_fast_get(db, key, |read| write_fast_get(out, protocol, read));
-            if handled.is_some() {
-                return Ok(false);
-            }
-        } else if n == 3 && frame.get(0).is_some_and(|c| command3(c, *b"SET")) && self.fast_ready()
-        {
-            let key = frame.get(1).unwrap();
-            let value = frame.get(2).unwrap();
-            let db = self.session.db();
-            if self
-                .session
-                .backend_mut()
-                .conn
-                .fast_set_string(db, key, value)
-            {
-                out.bytes_mut().extend_from_slice(b"+OK\r\n");
-                return Ok(false);
-            }
-        }
-        let (reply, end) = self.request(frame.to_owned(), p);
-        rr_resp::write(out, *p, &reply)?;
-        Ok(end)
     }
     fn request(&mut self, mut args: Args, p: &mut Protocol) -> (Reply, bool) {
         let mut name: Cow<'_, str> = upper_cow(args.first().map(Vec::as_slice).unwrap_or(b""));

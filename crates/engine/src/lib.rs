@@ -9,6 +9,7 @@ mod pubsub;
 mod recovery;
 mod run;
 mod script;
+mod shard;
 mod wait;
 pub use acl::Acl;
 pub use fast::{FastRead, SharedBulk};
@@ -21,11 +22,12 @@ use rr_keyspace::{Entry, Id, Store, Watch};
 use rr_persistence::FileJournal;
 use rr_transactions::{Installation as Production, Installation};
 pub use script::ScriptHub;
+use shard::Shard;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io,
     path::Path,
-    sync::{Arc, RwLock, RwLockWriteGuard},
+    sync::{Arc, RwLockWriteGuard},
 };
 #[inline]
 fn owner_hash(hash: u64, n: usize) -> usize {
@@ -44,7 +46,7 @@ fn owner(id: &Id, n: usize) -> usize {
 }
 type KeyspaceHook = (fn(u8, &[u8], &str), fn() -> bool);
 pub struct Engine {
-    shards: Vec<Arc<RwLock<Store>>>,
+    shards: Vec<Arc<Shard>>,
     journal: Option<FileJournal>,
     aof: bool,
     feed: rr_replication::Feed,
@@ -88,7 +90,7 @@ impl Engine {
     ) -> io::Result<Arc<Self>> {
         assert!((1..=64).contains(&n));
         let shards: Vec<_> = (0..n)
-            .map(|_| Arc::new(RwLock::new(Store::default())))
+            .map(|_| Arc::new(Shard::new(Store::default())))
             .collect();
         let journal = path
             .map(|p| {
@@ -459,7 +461,7 @@ impl Connection {
                     Some(Entry {
                         data: rr_keyspace::Data::String(value),
                         ..
-                    }) => Reply::Bulk(value.clone()),
+                    }) => Reply::Bulk(value.to_vec()),
                     Some(_) => Reply::err(WRONGTYPE),
                 };
             }
@@ -485,7 +487,7 @@ impl Connection {
             let key = op.args.pop().unwrap();
             s.replace(
                 (db, key),
-                Some(Entry::new(rr_keyspace::Data::String(value))),
+                Some(Entry::new(rr_keyspace::Data::String(value.into()))),
             );
             self.engine.notify_change();
             return rr_kernel::OK;

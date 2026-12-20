@@ -92,15 +92,16 @@ impl Connection {
                     .is_some_and(|deadline| deadline < self.engine.clock_view().now())
                 {
                     FastRead::Missing
-                } else if matches!(
-                    &entry.data,
-                    rr_keyspace::Data::String(value)
-                        if value.len() >= rr_kernel::SHARED_REPLY_MIN
-                ) {
-                    FastRead::SharedString(handle.into_shared())
                 } else {
                     match &entry.data {
-                        rr_keyspace::Data::String(value) => FastRead::String(value),
+                        rr_keyspace::Data::String(value) => {
+                            let bytes = value.as_slice();
+                            if bytes.len() >= rr_kernel::SHARED_REPLY_MIN {
+                                FastRead::SharedString(handle.into_shared())
+                            } else {
+                                FastRead::String(bytes)
+                            }
+                        }
                         _ => FastRead::WrongType,
                     }
                 }

@@ -1,6 +1,8 @@
 use rr_kernel::{Args, Reply};
 use rr_resp::{Protocol, SmallFrame, read, write};
 mod tls;
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     io::{self, BufReader, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
@@ -9,7 +11,6 @@ use std::{
         atomic::{AtomicU8, Ordering},
     },
     thread,
-    time::Duration,
 };
 pub use tls::{listen_tls, server_config};
 #[derive(Clone)]
@@ -260,6 +261,64 @@ fn record_proto(proto: &AtomicU8, p: Protocol) {
         Ordering::Release,
     );
 }
+enum FrameAction {
+    Next(usize),
+    Return(Step, usize),
+    Break,
+}
+#[inline(never)]
+fn process_slow_frame<C: Client>(
+    chunk: &[u8],
+    cursor: usize,
+    client: &mut C,
+    p: &mut Protocol,
+    output: &mut Output,
+    proto: &AtomicU8,
+    socket: &TcpStream,
+) -> io::Result<FrameAction> {
+    let mut small = SmallFrame::empty();
+    if rr_resp::parse_small_frame_into(&mut small, chunk, cursor).is_some() {
+        let next = small.next();
+        if small.is_empty() {
+            return Ok(FrameAction::Next(next));
+        }
+        if small.len() == 3 && client.takeover(small.args(), socket)? {
+            return Ok(FrameAction::Return(Step::End, next));
+        }
+        let end = client.request_frame(&small, p, output)?;
+        record_proto(proto, *p);
+        return Ok(if end {
+            FrameAction::Return(Step::End, next)
+        } else {
+            FrameAction::Next(next)
+        });
+    }
+    let (args, next) = match rr_resp::parse_buffer(chunk, cursor) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => return Ok(FrameAction::Break),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            return Ok(FrameAction::Return(Step::ProtocolError, cursor));
+        }
+        Err(e) => return Err(e),
+    };
+    if args.is_empty() {
+        return Ok(FrameAction::Next(next));
+    }
+    if args.len() == 3 {
+        let refs = [args[0].as_slice(), args[1].as_slice(), args[2].as_slice()];
+        if client.takeover(&refs, socket)? {
+            return Ok(FrameAction::Return(Step::End, next));
+        }
+    }
+    let (reply, end) = client.request(args, p);
+    write(output, *p, &reply)?;
+    record_proto(proto, *p);
+    Ok(if end {
+        FrameAction::Return(Step::End, next)
+    } else {
+        FrameAction::Next(next)
+    })
+}
 fn process_chunk<C: Client>(
     chunk: &[u8],
     client: &mut C,
@@ -269,58 +328,22 @@ fn process_chunk<C: Client>(
     socket: &TcpStream,
 ) -> io::Result<(Step, usize)> {
     let mut cursor = 0usize;
-    let mut small = SmallFrame::empty();
-    loop {
+    while cursor < chunk.len() {
         if let Some(next) = client.fast_requests(chunk, cursor, p, output)? {
             cursor = next;
             continue;
         }
-        if rr_resp::parse_small_frame_into(&mut small, chunk, cursor).is_some() {
-            cursor = small.next();
-            if small.is_empty() {
-                continue;
-            }
-            if small.len() == 3 && client.takeover(small.args(), socket)? {
-                return Ok((Step::End, cursor));
-            }
-            let end = client.request_frame(&small, p, output)?;
-            record_proto(proto, *p);
-            if end {
-                return Ok((Step::End, cursor));
-            }
-            continue;
-        }
-        let (args, next) = match rr_resp::parse_buffer(chunk, cursor) {
-            Ok(Some(parsed)) => parsed,
-            Ok(None) => break,
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                return Ok((Step::ProtocolError, cursor));
-            }
-            Err(e) => return Err(e),
-        };
-        cursor = next;
-        if args.is_empty() {
-            continue;
-        }
-        if args.len() == 3 {
-            let refs = [args[0].as_slice(), args[1].as_slice(), args[2].as_slice()];
-            if client.takeover(&refs, socket)? {
-                return Ok((Step::End, cursor));
-            }
-        }
-        let (reply, end) = client.request(args, p);
-        write(output, *p, &reply)?;
-        record_proto(proto, *p);
-        if end {
-            return Ok((Step::End, cursor));
+        match process_slow_frame(chunk, cursor, client, p, output, proto, socket)? {
+            FrameAction::Next(next) => cursor = next,
+            FrameAction::Break => break,
+            FrameAction::Return(step, at) => return Ok((step, at)),
         }
     }
     Ok((Step::Continue, cursor))
 }
+
 fn serve(mut socket: TcpStream, mut client: impl Client) -> io::Result<()> {
     socket.set_nodelay(true)?;
-    socket.set_read_timeout(Some(Duration::from_secs(300)))?;
-    socket.set_write_timeout(Some(Duration::from_secs(30)))?;
     let writer_socket = socket.try_clone()?;
     let proto = Arc::new(AtomicU8::new(2));
     let writer = Arc::new(Mutex::new(writer_socket));

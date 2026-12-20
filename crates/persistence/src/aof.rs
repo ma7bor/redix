@@ -26,7 +26,7 @@ pub fn encode(changes: &HashMap<Id, Option<Entry>>) -> Vec<u8> {
         let Some(entry) = value else { continue };
         match &entry.data {
             Data::String(b) => {
-                for (i, part) in b.chunks(8 << 20).enumerate() {
+                for (i, part) in b.as_slice().chunks(8 << 20).enumerate() {
                     frame(
                         &mut v,
                         &[if i == 0 { b"SET" } else { b"APPEND" }, key, part],

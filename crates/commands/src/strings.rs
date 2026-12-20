@@ -13,22 +13,25 @@ fn value_string(entry: Option<Entry>) -> Result<Vec<u8>, R> {
         Some(Entry {
             data: Data::String(b),
             ..
-        }) => Ok(b),
+        }) => Ok(b.to_vec()),
         _ => Err(R::err(WRONG)),
     }
 }
 fn write_string(s: &mut (impl Dataset + ?Sized), k: &[u8], b: Vec<u8>, deadline: Option<i64>) {
-    s.put(k, Some(Entry::with_deadline(Data::String(b), deadline)))
+    s.put(
+        k,
+        Some(Entry::with_deadline(Data::String(b.into()), deadline)),
+    )
 }
 pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Result<R, R> {
     let k = &a[0];
     if name == "SET" && a.len() == 2 {
-        s.put(k, Some(Entry::new(Data::String(a[1].clone()))));
+        s.put(k, Some(Entry::new(Data::String(a[1].clone().into()))));
         return Ok(OK);
     }
     if matches!(name, "GET" | "STRLEN") {
         return match s.view(k).map(|entry| &entry.data) {
-            Some(Data::String(value)) if name == "GET" => Ok(R::Bulk(value.clone())),
+            Some(Data::String(value)) if name == "GET" => Ok(R::Bulk(value.to_vec())),
             Some(Data::String(value)) => Ok(R::number(value.len())),
             None if name == "GET" => Ok(R::Null),
             None => Ok(R::Int(0)),
@@ -200,7 +203,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
                     Some(Entry {
                         data: Data::String(v),
                         ..
-                    }) => R::Bulk(v),
+                    }) => R::Bulk(v.to_vec()),
                     _ => return Err(R::err(WRONG)),
                 }
             } else {
@@ -210,7 +213,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
                 return Ok(if name == "SETNX" { R::Int(0) } else { previous });
             }
             let v = Entry::with_deadline(
-                Data::String(a[value].clone()),
+                Data::String(a[value].clone().into()),
                 if keep { ttl } else { expire },
             );
             s.put(k, v.alive(now).then_some(v));
@@ -283,7 +286,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
                 *slot = v;
             }
         }
-        s.put(dest, Some(Entry::new(Data::String(out))));
+        s.put(dest, Some(Entry::new(Data::String(out.into()))));
         return Ok(R::number(max));
     }
     if name == "BITFIELD" || name == "BITFIELD_RO" {
@@ -319,7 +322,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
                 return Ok(R::Null);
             }
             if ttl.is_some() || expire.is_some() {
-                let v = Entry::with_deadline(Data::String(b.clone()), expire);
+                let v = Entry::with_deadline(Data::String(b.clone().into()), expire);
                 s.put(k, v.alive(now).then_some(v))
             }
             return Ok(R::Bulk(b));
