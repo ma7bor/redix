@@ -60,8 +60,8 @@ Because each entry stores absolute deadlines and concrete IDs, the shard count i
 
 ### Hot-path fast path and zero-copy replies
 
-- TCP reads parse complete small bulk arrays (`GET`, `SET`, and control commands with up to three arguments) into a borrowed 64-byte `SmallFrame` on the stack. No argument vectors are allocated. Fragmented, inline, malformed, or larger frames fall back to the full owned parser and preserve exact protocol errors.
-- For the legacy in-memory standalone configuration with the default unrestricted user, plain `GET` and unconditional `SET` can enter a direct engine path. It still checks ACL generation, authentication, protocol/multi state, module registration, replica/journal/feed status, clock mode, and expiry before taking the shard lock; every other state uses the full overlay/transaction path.
+- TCP reads parse canonical `GET` and `SET` frames directly into borrowed `FastFrame` slices in the zero-allocation request loop; other complete small bulk arrays (control commands with up to three arguments) use a borrowed 64-byte `SmallFrame` on the stack. No argument vectors are allocated. Fragmented, inline, malformed, larger, or non-canonical frames fall back to the full owned parser and preserve exact protocol errors.
+- For the legacy in-memory standalone configuration with the default unrestricted user, plain `GET` and unconditional `SET` enter the direct engine path using a per-connection cached process hash seed, one 64-byte aligned slot/cell per key, and in-place `SmallBytes` storage for values up to 64 bytes. It still checks ACL generation, authentication, protocol/multi state, module registration, replica/journal/feed status, clock mode, and expiry before taking the shard lock; every other state uses the full overlay/transaction path.
 - Large `GET` replies (values ≥16 KiB) keep an immutable `Arc<Entry>` and emit the RESP header, stored payload, and terminator with `write_vectored` (`writev`). The payload is never copied into a reply buffer; a concurrent write replaces the entry through `Arc::make_mut`, so the in-flight reply reads the old snapshot safely.
 
 ## Crate map

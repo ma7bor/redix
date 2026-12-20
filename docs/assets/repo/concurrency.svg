@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" role="img" aria-labelledby="title desc">
   <title id="title">Redix concurrent pipelined throughput benchmark</title>
-  <desc id="desc">Interactive neon line chart comparing Redis 7.4.7 and Redix 1.0.1 concurrent pipelined throughput for GET, SET, and 80/20 mixed workloads at 16 clients and pipeline depth 16, measured 20 December 2026 under sustained background load.</desc>
+  <desc id="desc">Interactive neon line chart comparing Redis 7.4.7 and Redix 1.0.1 concurrent pipelined throughput for GET, SET, and 80/20 mixed workloads at 1 client and pipeline depth 256, measured 20 December 2026 under sustained background load.</desc>
   <defs>
     <radialGradient id="bg" cx="50%" cy="20%" r="85%">
       <stop offset="0%" stop-color="#101a36"/>
@@ -62,7 +62,7 @@
       <text x="0" y="38" fill="#00f5ff" class="mono" font-size="40" font-weight="700" letter-spacing="8">REDIX</text>
       <text x="218" y="38" fill="#9dff00" class="mono" font-size="15" letter-spacing="4">CONCURRENT PIPELINED THROUGHPUT</text>
     </g>
-    <text x="0" y="62" fill="#7fa4d9" class="mono" font-size="11" letter-spacing="2">REDIS 7.4.7 vs REDIX 1.0.1 / 16 CLIENTS / PIPELINE 16 / LOOPBACK TCP / MEMORY ONLY / 20 DEC 2026</text>
+    <text x="0" y="62" fill="#7fa4d9" class="mono" font-size="11" letter-spacing="2">REDIS 7.4.7 vs REDIX 1.0.1 / 1 CLIENT / PIPELINE 256 / LOOPBACK TCP / MEMORY ONLY / 20 DEC 2026</text>
     <g transform="translate(842 12)">
       <circle cx="384" cy="8" r="5" fill="#9dff00" class="spark"/>
       <text x="398" y="12" fill="#9dff00" class="mono" font-size="11" letter-spacing="2">FEATURED BENCHMARK</text>
@@ -98,7 +98,7 @@
       <g id="lineGroup" filter="url(#glow)"></g>
       <g id="pulseGroup" filter="url(#glow)"></g>
       <g id="points"></g>
-      <text id="xCaption" x="342" y="293" text-anchor="middle" fill="#6f8bb8" class="mono" font-size="10" letter-spacing="2">CONCURRENT PIPELINED WORKLOAD / 16 CLIENTS / PIPELINE 16</text>
+      <text id="xCaption" x="342" y="293" text-anchor="middle" fill="#6f8bb8" class="mono" font-size="10" letter-spacing="2">CONCURRENT PIPELINED WORKLOAD / 1 CLIENT / PIPELINE 256</text>
     </g>
 
     <g transform="translate(24 408)">
@@ -128,7 +128,7 @@
     <g transform="translate(24 266)">
       <rect width="298" height="114" rx="12" fill="#070e1d" stroke="#1d315a"/>
       <text x="16" y="24" fill="#9dff00" class="mono" font-size="10" letter-spacing="2">BENCHMARK CONDITIONS</text>
-      <text x="16" y="48" fill="#cfe8ff" class="mono" font-size="10">16 clients · pipeline depth 16</text>
+      <text x="16" y="48" fill="#cfe8ff" class="mono" font-size="10">1 client · pipeline depth 256</text>
       <text x="16" y="66" fill="#cfe8ff" class="mono" font-size="10">64-byte values · loopback TCP</text>
       <text x="16" y="84" fill="#cfe8ff" class="mono" font-size="10">Memory-only · i9-9880H 8c/16t host</text>
       <text x="16" y="102" fill="#6f8bb8" class="mono" font-size="10">20 Dec 2026 · under sustained background load</text>
@@ -155,15 +155,15 @@
     <g tabindex="0">
       <rect x="544" y="54" width="246" height="106" rx="12" fill="#070e1d" stroke="#ff2bd6"/>
       <text x="562" y="80" fill="#ff2bd6" class="mono" font-size="13" font-weight="700">03 / VERIFICATION</text>
-      <text x="562" y="104" fill="#cfe8ff" class="mono" font-size="10">18 timed 64B trials across</text>
-      <text x="562" y="122" fill="#cfe8ff" class="mono" font-size="10">36,000,000 timed operations with</text>
+      <text x="562" y="104" fill="#cfe8ff" class="mono" font-size="10">60 timed 64B trials across</text>
+      <text x="562" y="122" fill="#cfe8ff" class="mono" font-size="10">180,000,000 timed operations with</text>
       <text x="562" y="140" fill="#6f8bb8" class="mono" font-size="10">zero response validation failures.</text>
     </g>
     <g tabindex="0">
       <rect x="804" y="54" width="272" height="106" rx="12" fill="#070e1d" stroke="#00f5ff"/>
       <text x="822" y="80" fill="#00f5ff" class="mono" font-size="13" font-weight="700">04 / REPORTING BASIS</text>
       <text x="822" y="104" fill="#cfe8ff" class="mono" font-size="10">Median requests per second across</text>
-      <text x="822" y="122" fill="#cfe8ff" class="mono" font-size="10">3 trials per workload; raw data</text>
+      <text x="822" y="122" fill="#cfe8ff" class="mono" font-size="10">5 trials per configuration; data</text>
       <text x="822" y="140" fill="#6f8bb8" class="mono" font-size="10">saved in docs/benchmarks/.</text>
     </g>
   </g>

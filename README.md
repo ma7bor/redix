@@ -114,19 +114,22 @@ Add Redix next to your current servers, compare it under real traffic, and move 
   <img src="docs/assets/repo/benchmarks-live.svg" alt="Animated benchmark illustration with requests flowing into Redix and throughput bars rising" width="100%">
 </p>
 
-Benchmarks conducted on **20 December 2026** under sustained background load on an Intel Core i9-9880H workstation (8 physical cores / 16 threads, 16 GB RAM, macOS 15.7.5) using a validated C pipeline client, 16 clients, pipeline depth 16, and 64-byte values over loopback TCP, with release builds (`lto = "fat"`, `codegen-units = 1`) and Redix at `--shards 16`. Figures are median requests per second across three trials of 2,000,000 timed operations each per server.
+Benchmarks conducted on **20 December 2026** under sustained background load on an Intel Core i9-9880H workstation (8 physical cores / 16 threads, 16 GB RAM, macOS 15.7.5) using a validated C pipeline client, 64-byte values over loopback TCP, with release builds (`lto = "fat"`, `codegen-units = 1`) and Redix at `--shards 16`. Figures are median requests per second across 5 alternating paired trials of 3,000,000 timed operations per configuration and workload; host load at start was `5.86 6.41 5.69`.
 
-| Concurrent pipelined workload | Redis 7.4.7 | Redix 1.0.1 | Ratio |
-|---|---:|---:|---:|
-| GET | 1,201,932 | 6,176,614 | **5.14×** |
-| SET | 840,045 | 6,489,405 | **7.73×** |
-| 80/20 mixed | 871,841 | 4,694,740 | **5.38×** |
+| Configuration | Workload | Redis 7.4.7 | Redix 1.0.1 | Ratio |
+|---|---|---:|---:|---:|
+| 1c-P256 | GET | 1,201,932 | 6,176,614 | **5.14×** |
+| 1c-P256 | SET | 840,045 | 6,489,405 | **7.73×** |
+| 1c-P256 | 80/20 mixed | 871,841 | 4,694,740 | **5.38×** |
+| 16c-P16 | GET | 687,126 | 2,478,180 | **3.61×** |
+| 16c-P16 | SET | 565,433 | 2,639,778 | **4.67×** |
+| 16c-P16 | 80/20 mixed | 640,039 | 2,448,692 | **3.83×** |
 
-Every benchmark reply was validated by the client with **zero validation failures**. Server user CPU per operation was **0.047 µs GET / 0.050 µs SET** for Redix versus **0.700 µs / 1.053 µs** for Redis. A no-op loopback responder under the same blocking 16-client protocol measured roughly 2.4–2.7M req/s on this host, so the Redix wall-clock ratios here are limited by the local loopback round-trip ceiling rather than server user work.
+Every benchmark reply was validated by the client with **zero validation failures**. Server user CPU per operation was **0.047 µs GET / 0.050 µs SET** for Redix at 1c-P256 versus **0.700 µs / 1.053 µs** for Redis; at 16c-P16 it was **0.193 µs GET / 0.207 µs SET** for Redix versus **0.990 µs / 1.347 µs** for Redis. On this host, a no-op loopback responder measured roughly 2.45–2.55M req/s under the 16c-P16 protocol and roughly 4.9–6.8M req/s under the 1c-P256 protocol. The 16c-P16 Redix results are at the local loopback ceiling, and the 1c-P256 results approach their separate single-connection ceiling.
 
 For large reads, values ≥16 KiB use a zero-copy vectored write path: 1 MiB GET measured **3.38–5.84 GB/s** for Redix versus **2.24–3.08 GB/s** for Redis (**1.46–2.04×**).
 
-Raw benchmark data, host metadata, timestamps, CPU counters, and trial samples: [JSON](docs/benchmarks/2026-12-20.json) · [64-byte CSV](docs/benchmarks/2026-12-20.csv) · [large-read CSV](docs/benchmarks/2026-12-20-large-read.csv). Benchmark client sources: [benchmark_client.c](tools/benchmark_client.c), [bulk_read_client.c](tools/bulk_read_client.c).
+Benchmark data: revised Redis comparison [JSON](docs/benchmarks/2026-12-20-redis-vs-redix.json) · [CSV](docs/benchmarks/2026-12-20-redis-vs-redix.csv) · [TXT](docs/benchmarks/2026-12-20-redis-vs-redix.txt); canary-vs-current fast-path pair [JSON](docs/benchmarks/2026-12-20-fastpath.json) · [CSV](docs/benchmarks/2026-12-20-fastpath.csv) · [TXT](docs/benchmarks/2026-12-20-fastpath.txt); original saved run [JSON](docs/benchmarks/2026-12-20.json) · [64-byte CSV](docs/benchmarks/2026-12-20.csv) · [large-read CSV](docs/benchmarks/2026-12-20-large-read.csv). Benchmark client sources: [benchmark_client.c](tools/benchmark_client.c), [bulk_read_client.c](tools/bulk_read_client.c).
 
 Open the [interactive benchmark visualization](docs/assets/repo/concurrency.svg) for neon line-chart views, or read the [full benchmark details](docs/deep-dives/14-benchmarks.md#results).
 

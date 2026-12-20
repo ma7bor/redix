@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title desc">
   <title id="title">Redix benchmark results · 20 December 2026</title>
-  <desc id="desc">Animated throughput comparison between Redis 7.4.7 and Redix 1.0.1 for GET, SET, and 80/20 mixed workloads at 16 clients and pipeline depth 16, measured 20 December 2026 under sustained background load.</desc>
+  <desc id="desc">Animated throughput comparison between Redis 7.4.7 and Redix 1.0.1 for GET, SET, and 80/20 mixed workloads at 1 client and pipeline depth 256, measured 20 December 2026 under sustained background load.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#080d1a"/>
@@ -90,7 +90,7 @@
 
   <g class="ui">
     <text x="56" y="64" fill="#f2f7ff" font-size="32" font-weight="700">Redix benchmark results</text>
-    <text x="56" y="94" fill="#93a6c8" font-size="15">Concurrent pipelined throughput · 20 Dec 2026 · under sustained background load · 16 clients · pipeline depth 16 · 64-byte values · loopback TCP</text>
+    <text x="56" y="94" fill="#93a6c8" font-size="15">Concurrent pipelined throughput · 20 Dec 2026 · under sustained background load · 1 client · pipeline depth 256 · 64-byte values · loopback TCP</text>
     <path d="M1196 34 L1180 58 H1195 L1182 86 L1212 54 H1197 L1208 34 Z" fill="url(#redixBar)" filter="url(#titleGlow)" class="pulse"/>
     <text x="1146" y="51" text-anchor="end" fill="#c8ff68" font-size="11" font-weight="700" letter-spacing="2" class="pulse">LIVE</text>
   </g>
@@ -197,11 +197,11 @@
 
   <g class="ui">
     <rect x="56" y="548" width="378" height="58" rx="14" fill="#0d162a" stroke="#203354"/>
-    <text x="78" y="574" fill="#f2f7ff" font-size="18" font-weight="700">18</text>
+    <text x="78" y="574" fill="#f2f7ff" font-size="18" font-weight="700">60</text>
     <text x="78" y="592" fill="#7f94b6" font-size="10" letter-spacing="1.3">TIMED 64B BENCHMARK TRIALS</text>
 
     <rect x="451" y="548" width="378" height="58" rx="14" fill="#0d162a" stroke="#203354"/>
-    <text x="473" y="574" fill="#f2f7ff" font-size="18" font-weight="700">36,000,000</text>
+    <text x="473" y="574" fill="#f2f7ff" font-size="18" font-weight="700">180,000,000</text>
     <text x="473" y="592" fill="#7f94b6" font-size="10" letter-spacing="1.3">TIMED 64B OPERATIONS</text>
 
     <rect x="846" y="548" width="378" height="58" rx="14" fill="#0d162a" stroke="#203354"/>

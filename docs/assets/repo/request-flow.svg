@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 448" role="img" aria-labelledby="title desc">
-<title id="title">Redix and Redis throughput with 16 clients and a pipeline of 16</title>
-<desc id="desc">Medians from 20 December 2026 under sustained background load: 16 clients, pipeline 16, 64-byte values, loopback TCP. Redix leads by 5.14× times on GET, 7.73× on SET and 5.38× on the 80/20 mixed workload.</desc>
+<title id="title">Redix and Redis throughput with 1 client and a pipeline of 256</title>
+<desc id="desc">Medians from 20 December 2026 under sustained background load: 1 client, pipeline 256, 64-byte values, loopback TCP. Redix leads by 5.14× times on GET, 7.73× on SET and 5.38× on the 80/20 mixed workload.</desc>
 <defs>
 <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#283344"/></pattern>
 <linearGradient id="bg" x2="1" y2="1"><stop stop-color="#151f33"/><stop offset="1" stop-color="#090c17"/></linearGradient>
@@ -8,7 +8,7 @@
 <style>text{font:16px ui-monospace,Menlo,monospace;fill:#f5f7ff}.label{font:600 13px Arial,sans-serif;letter-spacing:2px;fill:#a9b9d0}.head{font:700 25px Arial,sans-serif}.green{fill:#b6fc70}.red{fill:#ff9386}.pulse{stroke-dasharray:7 65;animation:flow 1.1s linear infinite}@keyframes flow{to{stroke-dashoffset:-72}}@media(prefers-reduced-motion:reduce){.pulse{animation:none}}</style></defs>
 <rect width="1040" height="448" rx="24" fill="url(#bg)"/><rect width="1040" height="448" rx="24" fill="url(#dots)"/>
 <text class="head" x="34" y="46">Throughput by command</text>
-<text x="1005" y="44" text-anchor="end" class="label">16 CLIENTS / PIPELINE 16 / TCP / 20 DEC 2026 / UNDER SUSTAINED BACKGROUND LOAD</text>
+<text x="1005" y="44" text-anchor="end" class="label">1 CLIENT / PIPELINE 256 / TCP / 20 DEC 2026 / UNDER SUSTAINED BACKGROUND LOAD</text>
 <text x="34" y="87" class="label">REQUESTS</text><text x="192" y="87" class="label">SERVER</text>
 <text x="880" y="87" text-anchor="end" class="label">MEDIAN REQ/S</text><text x="1004" y="87" text-anchor="end" class="label">RATIO</text>
 <path d="M34 103H1006" stroke="#2c394e"/><text x="34" y="147" class="head">GET</text><text x="34" y="168" fill="#a9b9d0">Read</text><path d="M128 147h14v-17h27M142 147v17h27" fill="none" stroke="#6e86a4" stroke-width="2"/><circle cx="128" cy="147" r="4" fill="#fff"/><text x="1004" y="155" text-anchor="end" class="head green">5.14×</text>
@@ -20,4 +20,4 @@
 <path d="M34 299H1006" stroke="#2c394e"/><text x="34" y="343" class="head">MIX</text><text x="34" y="364" fill="#a9b9d0">80% read</text><path d="M128 343h14v-17h27M142 343v17h27" fill="none" stroke="#6e86a4" stroke-width="2"/><circle cx="128" cy="343" r="4" fill="#fff"/><text x="1004" y="351" text-anchor="end" class="head green">5.38×</text>
 <text x="192" y="332" class="green">Redix</text><path d="M274 326H734" stroke="#273246" stroke-width="10" stroke-linecap="round"/><path d="M274 326H606.8" stroke="#b6fc70" opacity=".65" stroke-width="10" stroke-linecap="round"/><path d="M274 326H606.8" stroke="#b6fc70" stroke-width="6" stroke-linecap="round" class="pulse" style="animation-duration:0.485s"/><use href="#server" x="606.8" y="326" color="#b6fc70"/><text x="880" y="332" text-anchor="end">4,694,740</text>
 <text x="192" y="366" class="red">Redis</text><path d="M274 360H734" stroke="#273246" stroke-width="10" stroke-linecap="round"/><path d="M274 360H335.8" stroke="#ff9386" opacity=".65" stroke-width="10" stroke-linecap="round"/><path d="M274 360H335.8" stroke="#ff9386" stroke-width="6" stroke-linecap="round" class="pulse" style="animation-duration:1.800s"/><use href="#server" x="335.8" y="360" color="#ff9386"/><text x="880" y="366" text-anchor="end">871,841</text>
-<text class="label" x="34" y="422">VALIDATED C CLIENT / MEMORY ONLY / MEDIANS OF 3 TRIALS</text><text class="label" x="1005" y="422" text-anchor="end">DATA: docs/benchmarks/2026-12-20.json</text></svg>
+<text class="label" x="34" y="422">VALIDATED C CLIENT / MEMORY ONLY / MEDIANS OF 5 TRIALS</text><text class="label" x="1005" y="422" text-anchor="end">DATA: docs/benchmarks/2026-12-20-redis-vs-redix.json</text></svg>

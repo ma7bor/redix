@@ -10,6 +10,8 @@ All notable changes to Redix are recorded in this file. The format follows Keep 
 - Redis 8.12 hash extensions (`HSETEX`, `HGETEX`, `HGETDEL`) and stream extensions (`XACKDEL`, `XDELEX`, `XNACK`, `XCFGSET`).
 - Hash-field expiry commands (`HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`, `HPERSIST`) with RDB/AOF metadata preservation.
 - Dated benchmark run data and validated C benchmark clients under `docs/benchmarks/` and `tools/`.
+- Redis compatibility and robustness coverage for scripting/Lua, ACL v2 enforcement, module host rollback/keyspace-event APIs, Sentinel config/script/quorum handling, cluster routing/migration validation, TLS hardening, and bounded-clock behavior.
+- Saved paired benchmark captures for 1c-P256 and 16c-P16: canary versus optimized Redix, and optimized Redix versus Redis 7.4.7.
 
 ### Changed
 - Hardened TrueTime validation, configured trusted states, drift rounding, single-sample sync, commit-wait wakeups, trust-loss handling, and lease fencing.
@@ -17,12 +19,14 @@ All notable changes to Redix are recorded in this file. The format follows Keep 
 - Optimized request hot paths with borrowed 64-byte stack frames, zero-allocation plain GET/SET fast paths, one open-addressed table per shard with hash reuse, word comparisons, and reused string capacity.
 - Reduced borrowed GET/SET hot-path assembly with branchless three-byte command matching, cached client readiness, a single engine fast-path gate, and outlined string replacement to keep `process_chunk` compact; request-loop size dropped from 15,456 to 9,680 bytes.
 - Added zero-copy large-value GET replies (≥16 KiB) using `Arc`-backed entries and vectored writes (`writev`), plus fat LTO/single-codegen-unit release builds.
-- Updated benchmark documentation and SVGs with the 20 December 2026 measurements under sustained background load: GET 665,733 req/s (3.61×), SET 493,200 req/s (4.77×), and 80/20 mixed 595,899 req/s (4.16×).
+- Borrowed GET/SET fast path now uses canonical `FastFrame` parsing, a per-connection cached hash seed, 64-byte aligned slot/cell storage, inline 64-byte `SmallBytes` values, and outlined cold paths. The fast request body is 6,000 bytes / 1,374 instructions with a 312-byte frame.
+- Updated benchmark documentation and SVGs with the 20 December 2026 measurements under sustained background load: 1c-P256 GET 6,176,614 req/s (5.14×), SET 6,489,405 req/s (7.73×), and 80/20 mixed 4,694,740 req/s (5.38×); 16c-P16 GET 2,478,180 req/s (3.61×), SET 2,639,778 req/s (4.67×), and 80/20 mixed 2,448,692 req/s (3.83×).
 
 ### Fixed
 - Corrected `XACK` arity, missing-key/group validation, all-or-nothing removal, duplicate handling, and PENDING consistency.
 - Preserved hash-field expiry metadata across mutations, `DUMP`/`RESTORE`, RDB, and AOF paths.
 - Added regression coverage for compatibility profiles, hash expiry, stream extensions, WAIT/WAITAOF sync, TrueTime guarantees, and memory accounting/eviction.
+- Corrected compatibility gaps across scripting, ACLs, modules, Sentinel, cluster, TLS, stream/hash expiry, and persistence while keeping zero reply-validation errors in the saved benchmark runs.
 
 ## [1.0.0] - 2026-12-17
 Initial Release

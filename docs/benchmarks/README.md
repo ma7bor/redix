@@ -1,6 +1,6 @@
 # Redix benchmark data
 
-This directory stores timestamped, machine-readable benchmark runs used in the documentation. Each run records the measurement date, host details, exact protocol, software revisions, raw trial rows, medians, CPU counters, and validation results.
+This directory stores timestamped, machine-readable benchmark runs used in the documentation. Each run records the measurement date, host details, exact protocol, software revisions, medians, CPU counters, and validation results; where raw trial rows are not included, the JSON records `raw_trial_rows_saved: false` and preserves the captured summary output instead.
 
 ## 2026-12-20
 
@@ -36,7 +36,7 @@ The benchmark client sources live in `tools/benchmark_client.c` and `tools/bulk_
 
 ### Interpretation note
 
-This run was conducted under sustained background load. On this host, a no-op loopback TCP responder measured roughly 2.4–2.7M req/s under the same blocking 16-client/pipeline-16 protocol. The Redix wall-clock ratios in this run are therefore limited by the local loopback round-trip/scheduling ceiling rather than server user-space work; the saved JSON records per-operation server user and system CPU so the lower Redix user-space cost (0.29 µs GET / 0.33 µs SET versus Redis 1.02 µs / 1.53 µs) can be checked directly.
+This run was conducted under sustained background load. On this host, a no-op loopback responder measured roughly 2.45–2.55M req/s under the 16c-P16 protocol and roughly 4.9–6.8M req/s under the 1c-P256 protocol. The 16c-P16 Redix results are at the local loopback ceiling, and the 1c-P256 results approach their separate single-connection ceiling. The 16c-P16 Redix wall-clock ratios in this run are therefore limited by the local loopback round-trip/scheduling ceiling rather than server user-space work; the saved JSON records per-operation server user and system CPU so the lower Redix user-space cost (0.047 µs GET / 0.050 µs SET versus Redis 0.700 µs / 1.053 µs at 1c-P256; 0.193 µs / 0.207 µs versus 0.990 µs / 1.347 µs at 16c-P16) can be checked directly.
 
 ## 2026-12-20 Redis vs Redix fast-path bench
 
