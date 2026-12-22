@@ -23,6 +23,7 @@ struct State {
     offset: u64,
     backlog: VecDeque<u8>,
     next_replica: u64,
+    peers: BTreeMap<u64, std::net::SocketAddr>,
     subscribers: BTreeMap<u64, SyncSender<Block>>,
     replicas: BTreeMap<u64, Arc<ReplicaAck>>,
 }
@@ -51,6 +52,7 @@ impl Feed {
             offset: 0,
             backlog: VecDeque::new(),
             next_replica: 0,
+            peers: BTreeMap::new(),
             subscribers: BTreeMap::new(),
             replicas: BTreeMap::new(),
         };
@@ -199,12 +201,21 @@ impl Feed {
         });
         Self::count_acks(&state, target, aof)
     }
+    pub fn peer_offset(&self, peer: std::net::SocketAddr) -> Option<u64> {
+        let state = self.state.0.lock().unwrap();
+        let (id, _) = state.peers.iter().find(|(_, p)| **p == peer)?;
+        state
+            .replicas
+            .get(id)
+            .map(|ack| ack.offset.load(Ordering::Acquire))
+    }
     pub fn replicas_acked(&self) -> usize {
         self.count_acks_at(self.offset(), false)
     }
 }
 impl Drop for Subscription {
     fn drop(&mut self) {
+        self.feed.state.0.lock().unwrap().peers.remove(&self.id);
         self.feed.disconnect(self.id);
     }
 }
@@ -232,6 +243,13 @@ impl Subscription {
         self.stream_tail(socket)
     }
     fn stream_tail(self, mut socket: TcpStream) -> io::Result<()> {
+        self.feed
+            .state
+            .0
+            .lock()
+            .unwrap()
+            .peers
+            .insert(self.id, socket.peer_addr()?);
         socket.set_read_timeout(None)?;
         let reader = socket.try_clone()?;
         let disconnected = Arc::new(AtomicBool::new(false));
@@ -367,9 +385,19 @@ pub struct Upstream {
     offset: u64,
 }
 impl Upstream {
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
     pub fn consume(
         &mut self,
         mut apply: impl FnMut(Vec<rr_kernel::Args>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.consume_with_offset(&mut apply, |_| {})
+    }
+    pub fn consume_with_offset(
+        &mut self,
+        mut apply: impl FnMut(Vec<rr_kernel::Args>) -> io::Result<()>,
+        mut progress: impl FnMut(u64),
     ) -> io::Result<()> {
         let mut db = 0;
         let mut pending = None::<Vec<rr_kernel::Args>>;
@@ -413,6 +441,7 @@ impl Upstream {
             }
             self.offset = self.offset.checked_add(consumed).ok_or_else(invalid)?;
             if pending.is_none() {
+                progress(self.offset);
                 let n = self.offset.to_string();
                 write!(
                     self.input.get_mut(),

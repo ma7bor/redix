@@ -36,10 +36,9 @@ pub fn encode(changes: &HashMap<Id, Option<Entry>>) -> Vec<u8> {
                     frame(&mut v, &[b"SET", key, b""])
                 }
             }
-            Data::Hash(m) if !entry.field_ttls.is_empty() => {
+            Data::Hash(_) | Data::Set(_) if !entry.field_ttls.is_empty() => {
                 let payload = rr_rdb::encode_dump(&entry.data, &entry.field_ttls);
                 frame(&mut v, &[b"RESTORE", key, b"0", &payload, b"REPLACE"]);
-                let _ = m;
             }
             Data::Hash(m) => {
                 for (k, b) in m {
@@ -61,97 +60,15 @@ pub fn encode(changes: &HashMap<Id, Option<Entry>>) -> Vec<u8> {
                     frame(&mut v, &[b"ZADD", key, x.to_string().as_bytes(), k])
                 }
             }
-            Data::Array(_) | Data::Gcra(_) | Data::Bitmap { .. } | Data::Module { .. } => {
+            // RESTORE retains stream high-water marks, empty streams and pending
+            // deliveries whose entries have been deleted. XCLAIM cannot recreate those.
+            Data::Stream(_)
+            | Data::Array(_)
+            | Data::Gcra(_)
+            | Data::Bitmap { .. }
+            | Data::Module { .. } => {
                 let payload = rr_rdb::encode_dump(&entry.data, &entry.field_ttls);
                 frame(&mut v, &[b"RESTORE", key, b"0", &payload, b"REPLACE"]);
-            }
-            Data::Stream(st) => {
-                if st.entries.is_empty() && st.groups.is_empty() {
-                    frame(
-                        &mut v,
-                        &[b"XGROUP", b"CREATE", key, b"__rr_init__", b"0", b"MKSTREAM"],
-                    );
-                    frame(&mut v, &[b"XGROUP", b"DESTROY", key, b"__rr_init__"]);
-                } else {
-                    for (id, fields) in &st.entries {
-                        let mut args: Vec<Vec<u8>> = vec![
-                            b"XADD".to_vec(),
-                            key.clone(),
-                            format!("{}-{}", id.ms, id.seq).into_bytes(),
-                        ];
-                        for (f, val) in fields {
-                            args.push(f.clone());
-                            args.push(val.clone());
-                        }
-                        let refs: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
-                        frame(&mut v, &refs);
-                    }
-                    if st.entries.is_empty() {
-                        frame(
-                            &mut v,
-                            &[b"XGROUP", b"CREATE", key, b"__rr_init__", b"0", b"MKSTREAM"],
-                        );
-                        frame(&mut v, &[b"XGROUP", b"DESTROY", key, b"__rr_init__"]);
-                    }
-                    let last = format!("{}-{}", st.last_id.ms, st.last_id.seq);
-                    let added = st.entries_added.to_string();
-                    let deleted = format!("{}-{}", st.max_deleted_id.ms, st.max_deleted_id.seq);
-                    frame(
-                        &mut v,
-                        &[
-                            b"XSETID",
-                            key,
-                            last.as_bytes(),
-                            b"ENTRIESADDED",
-                            added.as_bytes(),
-                            b"MAXDELETEDID",
-                            deleted.as_bytes(),
-                        ],
-                    );
-                    for (name, g) in &st.groups {
-                        let last = format!("{}-{}", g.last_id.ms, g.last_id.seq);
-                        let er = g.entries_read.to_string();
-                        frame(
-                            &mut v,
-                            &[
-                                b"XGROUP",
-                                b"CREATE",
-                                key,
-                                name,
-                                last.as_bytes(),
-                                b"ENTRIESREAD",
-                                er.as_bytes(),
-                                b"MKSTREAM",
-                            ],
-                        );
-                        for (id, p) in &g.pending {
-                            let idstr = format!("{}-{}", id.ms, id.seq);
-                            let time = p.delivery_time.to_string();
-                            let count = p.delivery_count.to_string();
-                            frame(
-                                &mut v,
-                                &[
-                                    b"XCLAIM",
-                                    key,
-                                    name,
-                                    &p.consumer,
-                                    b"0",
-                                    idstr.as_bytes(),
-                                    b"TIME",
-                                    time.as_bytes(),
-                                    b"RETRYCOUNT",
-                                    count.as_bytes(),
-                                    b"FORCE",
-                                    b"JUSTID",
-                                ],
-                            );
-                        }
-                        for (cname, c) in &g.consumers {
-                            frame(&mut v, &[b"XGROUP", b"CREATECONSUMER", key, name, cname]);
-                            let _ = c;
-                        }
-                    }
-                }
             }
         }
         if let Some(t) = entry.deadline {

@@ -103,3 +103,26 @@ fn stalled_and_failed_sync_never_report_durable() {
     assert!(journal.submit_raw(b"after".to_vec()).is_err());
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn dropping_writer_drains_accepted_records_and_unlocks_file() {
+    let path = temp_path("immediate-reopen");
+    for n in 0..16 {
+        let mut count = 0;
+        let log = FileJournal::open_aof(&path, |_| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, n);
+        let submitted = log
+            .submit_raw(b"*2\r\n$4\r\nINCR\r\n$1\r\nx\r\n".to_vec())
+            .unwrap();
+        drop(log);
+        submitted
+            .ack
+            .try_recv()
+            .expect("drop must drain the writer");
+    }
+    std::fs::remove_file(path).unwrap();
+}

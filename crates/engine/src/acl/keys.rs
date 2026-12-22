@@ -111,7 +111,10 @@ pub(crate) fn key_requirements(op: &Op) -> Vec<Req> {
             out.push(write(&a[1]));
             return out;
         }
-        "LMOVE" | "RPOPLPUSH" | "BLMOVE" | "BRPOPLPUSH" if a.len() >= 2 => {
+        "LMOVE" | "LMOVEM" | "BLMOVEM" | "ZMOVE" | "BZMOVE" | "ZMOVEMEMBER" | "RPOPLPUSH"
+        | "BLMOVE" | "BRPOPLPUSH"
+            if a.len() >= 2 =>
+        {
             out.push(rw(&a[0]));
             out.push(write(&a[1]));
             return out;

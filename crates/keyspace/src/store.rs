@@ -117,6 +117,8 @@ impl Entry {
     }
     pub fn alive(&self, now: i64) -> bool {
         self.deadline.is_none_or(|x| x >= now)
+            && (self.field_ttls.is_empty()
+                || !matches!(&self.data,Data::Set(m) if m.len()==self.field_ttls.len() && self.field_ttls.values().all(|x|*x<now)))
     }
 }
 pub struct Watch(Arc<AtomicBool>, Option<i64>);
@@ -140,13 +142,24 @@ impl Watch {
         self.0.load(Ordering::Acquire) || self.1.is_some_and(|d| d < now)
     }
 }
+// Keep the only per-overwrite counter first. On the aligned shard this keeps
+// it next to the write lock instead of dirtying another cache line on SET.
+#[repr(C)]
 #[derive(Default)]
 pub struct Store {
+    changes: u64,
     values: Page,
     watches: HashMap<Id, Weak<AtomicBool>>,
     deadlines: BTreeSet<(i64, Id)>,
 }
 impl Store {
+    /// Count committed changes locally under the existing shard write guard.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+    pub fn reset_changes(&mut self) {
+        self.changes = 0;
+    }
     pub fn image(&self) -> Image {
         Image {
             table: Arc::new(self.values.clone()),
@@ -175,6 +188,7 @@ impl Store {
             }
             let hash = rr_kernel::key_hash(k.0, &k.1);
             if let Some(entry) = self.values.remove_owned(&k, hash) {
+                self.changes = self.changes.wrapping_add(1);
                 removed = removed.saturating_add(entry_bytes(&k.1, entry.as_ref()) as u64);
             }
         }
@@ -240,17 +254,14 @@ impl Store {
         let hash = rr_kernel::key_hash(k.0, &k.1);
         match v {
             Some(x) => {
+                self.changes = self.changes.wrapping_add(1);
                 let new_deadline = x.deadline;
                 if let Some(pos) = self.values.find(k.0, &k.1, hash) {
                     let slot = self.values.slot_mut(pos);
                     if let Some(d) = slot.entry.as_ref().deadline {
                         self.deadlines.remove(&(d, k.clone()));
                     }
-                    if let Some(e) = slot.entry.get_mut() {
-                        *e = x;
-                    } else {
-                        slot.entry = EntryRef::new(x);
-                    }
+                    slot.entry.replace(x);
                     if let Some(d) = new_deadline {
                         self.deadlines.insert((d, k));
                     }
@@ -262,30 +273,25 @@ impl Store {
                 }
             }
             None => {
-                if let Some(old) = self.values.remove_owned(&k, hash)
-                    && let Some(d) = old.as_ref().deadline
-                {
-                    self.deadlines.remove(&(d, k));
+                if let Some(old) = self.values.remove_owned(&k, hash) {
+                    self.changes = self.changes.wrapping_add(1);
+                    if let Some(d) = old.as_ref().deadline {
+                        self.deadlines.remove(&(d, k));
+                    }
                 }
             }
         }
     }
     #[inline(always)]
-    fn overwrite_string(existing: &mut SmallBytes, value: &[u8]) {
-        existing.overwrite(value);
-    }
-    #[inline(always)]
     pub fn replace_string_hashed(&mut self, db: u8, key: &[u8], value: &[u8], hash: u64) {
+        self.changes = self.changes.wrapping_add(1);
         if self.watches.is_empty()
             && value.len() < rr_kernel::SHARED_REPLY_MIN
             && let Some(slot) = self.values.find_slot_mut(db, key, hash)
-            && let Some(entry) = slot.entry.get_mut()
-            && entry.deadline.is_none()
-            && entry.field_ttls.is_empty()
-            && entry.attrs.is_empty()
+            && let EntryRef::Inline { plain: true, entry } = &mut slot.entry
             && let Data::String(existing) = &mut entry.data
         {
-            Self::overwrite_string(existing, value);
+            existing.overwrite(value);
             return;
         }
         self.replace_string_hashed_slow(db, key, value, hash);
@@ -302,36 +308,17 @@ impl Store {
         if let Some(pos) = self.values.find(db, key, hash) {
             let slot = self.values.slot_mut(pos);
             let old_deadline = slot.entry.as_ref().deadline;
-            let old_key_deadline = old_deadline.map(|_| slot.key.clone());
-            if value.len() < rr_kernel::SHARED_REPLY_MIN
-                && let Some(entry) = slot.entry.get_mut()
-                && let Data::String(existing) = &mut entry.data
-            {
-                if let (Some(d), Some(k)) = (old_deadline, old_key_deadline) {
-                    self.deadlines.remove(&(d, k));
-                }
-                Self::overwrite_string(existing, value);
-                entry.deadline = None;
-                if !entry.field_ttls.is_empty() {
-                    entry.field_ttls.clear();
-                }
-                if !entry.attrs.is_empty() {
-                    entry.attrs.clear();
-                }
+            if let Some(d) = old_deadline {
+                self.deadlines.remove(&(d, slot.key.clone()));
+            }
+            if value.len() < rr_kernel::SHARED_REPLY_MIN && slot.entry.reset_string(value) {
                 return;
             }
-            if let (Some(d), Some(k)) = (old_deadline, old_key_deadline) {
-                self.deadlines.remove(&(d, k));
-            }
-            let mut data = Vec::with_capacity(value.len());
-            rr_kernel::extend_bytes(&mut data, value);
-            slot.entry = EntryRef::new(Entry::new(Data::String(data.into())));
+            slot.entry = EntryRef::new(Entry::new(Data::String(SmallBytes::from(value))));
         } else {
-            let mut data = Vec::with_capacity(value.len());
-            rr_kernel::extend_bytes(&mut data, value);
             self.values.insert_new_owned(
                 (db, key.to_vec()),
-                EntryRef::new(Entry::new(Data::String(data.into()))),
+                EntryRef::new(Entry::new(Data::String(SmallBytes::from(value)))),
                 hash,
             );
         }
@@ -370,15 +357,28 @@ impl<'a> EntryLookup<'a> {
 }
 #[derive(Clone)]
 enum EntryRef {
-    Inline(Box<Entry>),
+    // The flag fits beside the discriminant in the existing 64-byte slot.
+    // Only replace and reset_string can change the boxed entry's metadata.
+    Inline { plain: bool, entry: Box<Entry> },
     Shared(Arc<Entry>),
 }
 const _: () = assert!(std::mem::size_of::<EntryRef>() <= 32);
 impl EntryRef {
     #[inline]
+    fn plain(entry: &Entry) -> bool {
+        entry.deadline.is_none() && entry.field_ttls.is_empty() && entry.attrs.is_empty()
+    }
+    #[inline]
+    fn inline(entry: &Entry) -> bool {
+        matches!(&entry.data, Data::String(value) if value.len() < rr_kernel::SHARED_REPLY_MIN)
+    }
+    #[inline]
     fn new(entry: Entry) -> Self {
-        if matches!(&entry.data, Data::String(value) if value.len() < rr_kernel::SHARED_REPLY_MIN) {
-            Self::Inline(Box::new(entry))
+        if Self::inline(&entry) {
+            Self::Inline {
+                plain: Self::plain(&entry),
+                entry: Box::new(entry),
+            }
         } else {
             Self::Shared(Arc::new(entry))
         }
@@ -386,16 +386,41 @@ impl EntryRef {
     #[inline]
     fn as_ref(&self) -> &Entry {
         match self {
-            Self::Inline(entry) => entry,
+            Self::Inline { entry, .. } => entry,
             Self::Shared(entry) => entry,
         }
     }
     #[inline]
-    fn get_mut(&mut self) -> Option<&mut Entry> {
-        match self {
-            Self::Inline(entry) => Some(entry),
-            Self::Shared(entry) => Arc::get_mut(entry),
+    fn replace(&mut self, value: Entry) {
+        // Reclassify on size or type transitions. Large GET replies must
+        // share the Arc, and a return to small strings must regain inline SET.
+        if Self::inline(&value) {
+            if let Self::Inline { plain, entry } = self {
+                *plain = Self::plain(&value);
+                **entry = value;
+                return;
+            }
+        } else if let Self::Shared(entry) = self
+            && let Some(current) = Arc::get_mut(entry)
+        {
+            *current = value;
+            return;
         }
+        *self = Self::new(value);
+    }
+    fn reset_string(&mut self, value: &[u8]) -> bool {
+        let Self::Inline { plain, entry } = self else {
+            return false;
+        };
+        let Data::String(existing) = &mut entry.data else {
+            return false;
+        };
+        existing.overwrite(value);
+        entry.deadline = None;
+        entry.field_ttls.clear();
+        entry.attrs.clear();
+        *plain = true;
+        true
     }
 }
 #[derive(Clone)]
@@ -418,7 +443,7 @@ fn slot_key_eq(slot: &Slot, key: &[u8]) -> bool {
         let y = u64::from_ne_bytes(key[8..].try_into().unwrap());
         return a == x && b == y;
     }
-    bytes_eq(stored, key)
+    stored.as_slice() == key
 }
 #[derive(Clone)]
 #[repr(align(64))]
@@ -430,31 +455,7 @@ enum Cell {
 const _: () = assert!(std::mem::size_of::<Slot>() == 64);
 const _: () = assert!(std::mem::size_of::<Cell>() == 64);
 const PAGE_MIN: usize = 8;
-#[inline(always)]
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    if a.len() == 16 {
-        let (a0, a1) = a.split_at(8);
-        let (b0, b1) = b.split_at(8);
-        let a0 = u64::from_ne_bytes(a0.try_into().unwrap());
-        let a1 = u64::from_ne_bytes(a1.try_into().unwrap());
-        let b0 = u64::from_ne_bytes(b0.try_into().unwrap());
-        let b1 = u64::from_ne_bytes(b1.try_into().unwrap());
-        return a0 == b0 && a1 == b1;
-    }
-    let mut ac = a.chunks_exact(8);
-    let mut bc = b.chunks_exact(8);
-    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
-        let x = u64::from_ne_bytes(x.try_into().unwrap());
-        let y = u64::from_ne_bytes(y.try_into().unwrap());
-        if x != y {
-            return false;
-        }
-    }
-    ac.remainder() == bc.remainder()
-}
+
 #[derive(Clone, Default)]
 pub(crate) struct Page {
     cells: Vec<Cell>,
@@ -535,7 +536,7 @@ impl Page {
     fn lookup_handle(&self, db: u8, key: &[u8], hash: u64) -> Option<EntryLookup<'_>> {
         let slot = self.find_slot(db, key, hash)?;
         Some(match &slot.entry {
-            EntryRef::Inline(entry) => EntryLookup::Inline(entry),
+            EntryRef::Inline { entry, .. } => EntryLookup::Inline(entry),
             EntryRef::Shared(entry) => EntryLookup::Shared(entry),
         })
     }

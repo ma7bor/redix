@@ -32,15 +32,43 @@ impl Engine {
             engine.set_loading(true);
             let loaded = Self::load_aof(&mut engine, p);
             engine.set_loading(false);
-            let log = loaded?;
-            let state = Arc::get_mut(&mut engine).expect("unpublished engine");
-            state.journal = log;
-            state.aof = true;
+            let log = loaded?.ok_or_else(|| io::Error::other("missing writable AOF segment"))?;
+            engine
+                .journal
+                .set(log)
+                .map_err(|_| io::Error::other("journal already open"))?;
             engine.refresh_fast_blocked();
+        }
+        for shard in &engine.shards {
+            shard.write().unwrap().reset_changes();
         }
         Ok(engine)
     }
 
+    /// Publish the writer at the same shard-ordered cut as the initial RDB image.
+    /// A pre-existing file must be loaded at startup, never silently replaced.
+    pub fn enable_aof(&self, path: &Path) -> io::Result<()> {
+        let guards: Vec<_> = self.shards.iter().map(|s| s.write().unwrap()).collect();
+        if self.aof_enabled() {
+            return Ok(());
+        }
+        if self.native_journal || self.is_replica() {
+            return Err(io::Error::other("incompatible recovery mode"));
+        }
+        let image = Snapshot {
+            at: self.snapshot_cutoff(),
+            images: guards.iter().map(|g| g.image()).collect(),
+            functions: self.scripts.library_codes(),
+            extras: self.extras.lock().unwrap().clone(),
+        };
+        let log = FileJournal::create_aof(path, &image.encode())?;
+        self.journal
+            .set(log)
+            .map_err(|_| io::Error::other("journal already open"))?;
+        self.refresh_fast_blocked();
+        drop(guards);
+        Ok(())
+    }
     fn load_aof(engine: &mut Arc<Self>, p: &Path) -> io::Result<Option<FileJournal>> {
         let manifest = if p.is_dir() {
             let mut found = None;
@@ -174,7 +202,10 @@ impl Engine {
         }
         *self.extras.lock().unwrap() = decoded.extras;
         let mut guards: Vec<_> = self.shards.iter().map(|s| s.write().unwrap()).collect();
-        for (guard, state) in guards.iter_mut().zip(stores) {
+        self.saved_changes
+            .store(0, std::sync::atomic::Ordering::Release);
+        for (guard, mut state) in guards.iter_mut().zip(stores) {
+            state.reset_changes();
             **guard = state;
         }
         drop(guards);
@@ -182,15 +213,17 @@ impl Engine {
         self.clear_access();
         Ok(())
     }
-    fn cut(&self, subscribe: bool) -> (Snapshot, Option<(Subscription, String, u64)>) {
+    fn cut(&self, subscribe: bool) -> (Snapshot, Option<(Subscription, String, u64)>, u64) {
         let at = self.snapshot_cutoff();
         let guards: Vec<_> = self.shards.iter().map(|s| s.read().unwrap()).collect();
         let images = guards.iter().map(|guard| guard.image()).collect();
-        drop(guards);
+        let changes = guards.iter().map(|g| g.changes()).sum();
         let sub = subscribe.then(|| {
+            let sub = self.feed.subscribe_full();
             self.mark_feed_active();
-            self.feed.subscribe_full()
+            sub
         });
+        drop(guards);
         (
             Snapshot {
                 at,
@@ -199,13 +232,29 @@ impl Engine {
                 extras: self.extras.lock().unwrap().clone(),
             },
             sub,
+            changes,
         )
     }
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        self.cut(false).0.save(path)
+        let (image, _, changes) = self.cut(false);
+        image.save(path)?;
+        self.saved_changes
+            .fetch_max(changes, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+    pub fn unsaved_changes(&self) -> u64 {
+        let total: u64 = self
+            .shards
+            .iter()
+            .map(|s| s.read().unwrap().changes())
+            .sum();
+        total.saturating_sub(
+            self.saved_changes
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
     }
     pub fn synchronize(&self, socket: TcpStream) -> io::Result<()> {
-        let (image, sub) = self.cut(true);
+        let (image, sub, _) = self.cut(true);
         let (sub, replid, offset) = sub.unwrap();
         sub.stream_full(socket, &replid, offset, &image.encode())
     }
@@ -236,12 +285,16 @@ impl Engine {
         port: u16,
         listener_port: u16,
     ) -> io::Result<()> {
-        if self.journal.is_some() {
+        if self.journal.get().is_some() {
             return Err(io::Error::other("replica needs a fresh memory-only store"));
         }
         self.stop_replication();
         let (image, mut input) = rr_replication::connect_addr_port(host, port, listener_port)?;
         self.restore(&image)?;
+        self.upstream_offset
+            .store(input.offset(), std::sync::atomic::Ordering::Release);
+        self.upstream_connected
+            .store(true, std::sync::atomic::Ordering::Release);
         drop(image);
         let engine = self.clone();
         let host = host.to_string();
@@ -254,12 +307,22 @@ impl Engine {
                     if stop.load(std::sync::atomic::Ordering::Acquire) {
                         return;
                     }
-                    if let Err(e) = input.consume(|batch| engine.apply_frames(batch)) {
+                    if let Err(e) = input.consume_with_offset(
+                        |batch| engine.apply_frames(batch),
+                        |n| {
+                            engine
+                                .upstream_offset
+                                .store(n, std::sync::atomic::Ordering::Release)
+                        },
+                    ) {
                         eprintln!("replication interrupted: {e}")
                     }
                     if stop.load(std::sync::atomic::Ordering::Acquire) {
                         return;
                     }
+                    engine
+                        .upstream_connected
+                        .store(false, std::sync::atomic::Ordering::Release);
                     loop {
                         thread::sleep(Duration::from_millis(500));
                         if stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -269,6 +332,12 @@ impl Engine {
                             rr_replication::connect_addr_port(&host, port, listener_port)
                             && engine.restore(&image).is_ok()
                         {
+                            engine
+                                .upstream_offset
+                                .store(r.offset(), std::sync::atomic::Ordering::Release);
+                            engine
+                                .upstream_connected
+                                .store(true, std::sync::atomic::Ordering::Release);
                             input = r;
                             break;
                         }

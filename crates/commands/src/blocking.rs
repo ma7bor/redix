@@ -165,23 +165,28 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
             }
             Ok(R::Abort)
         }
-        "BZMPOP" => {
-            parse_timeout(&a[0])?;
-            let numkeys = num(&a[1])?;
+        "BZMPOP" | "ZMPOP" => {
+            let a = if name == "BZMPOP" {
+                parse_timeout(&a[0])?;
+                &a[1..]
+            } else {
+                a.as_slice()
+            };
+            let numkeys = num(&a[0])?;
             if numkeys <= 0 {
                 return Err(R::err("ERR numkeys should be greater than 0"));
             }
             let n = usize::try_from(numkeys).map_err(|_| R::err(INT))?;
-            if 2 + n >= a.len() {
+            if 1 + n >= a.len() {
                 return Err(R::err(SYNTAX));
             }
-            let dir = a[2 + n].to_ascii_uppercase();
+            let dir = a[1 + n].to_ascii_uppercase();
             let inner = match dir.as_slice() {
                 b"MIN" => "ZPOPMIN",
                 b"MAX" => "ZPOPMAX",
                 _ => return Err(R::err(SYNTAX)),
             };
-            let rest = &a[3 + n..];
+            let rest = &a[2 + n..];
             let count = if rest.is_empty() {
                 1usize
             } else if rest.len() == 2 && rest[0].eq_ignore_ascii_case(b"COUNT") {
@@ -194,7 +199,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
                 return Err(R::err(SYNTAX));
             };
             let cs = count.to_string().into_bytes();
-            for key in &a[2..2 + n] {
+            for key in &a[1..1 + n] {
                 let r = super::zset::run(inner, &op(&[key, &cs]), s, t)?;
                 match r {
                     R::Scored(items) if items.is_empty() => continue,

@@ -8,7 +8,7 @@ impl Op {
     pub fn single_key(&self) -> Option<&[u8]> {
         match self.name.as_str() {
             // LMPOP with one key stays on the single-shard path.
-            "LMPOP" if self.args.first().and_then(|n| integer(n)) == Some(1) => {
+            "LMPOP" | "ZMPOP" if self.args.first().and_then(|n| integer(n)) == Some(1) => {
                 self.args.get(1).map(Vec::as_slice)
             }
             "PING"
@@ -24,6 +24,7 @@ impl Op {
             | "FLUSHALL"
             | "MSET"
             | "MSETNX"
+            | "MSETEX"
             | "MGET"
             | "DEL"
             | "UNLINK"
@@ -35,6 +36,8 @@ impl Op {
             | "LMOVE"
             | "RPOPLPUSH"
             | "LMPOP"
+            | "ZMPOP"
+            | "LCS"
             | "ZRANGESTORE"
             | "SDIFF"
             | "SINTER"
@@ -43,6 +46,8 @@ impl Op {
             | "SINTERSTORE"
             | "SUNIONSTORE"
             | "SINTERCARD"
+            | "SUNIONCARD"
+            | "SDIFFCARD"
             | "ZUNION"
             | "ZINTER"
             | "ZDIFF"
@@ -65,6 +70,7 @@ impl Op {
             | "FCALL_RO"
             | "XREAD"
             | "XREADGROUP"
+            | "GEOSEARCHSTORE"
             | "GEOSEARCH"
             | "GEORADIUS"
             | "GEORADIUSBYMEMBER"
@@ -73,6 +79,11 @@ impl Op {
             | "BLPOP"
             | "BRPOP"
             | "BLMOVE"
+            | "LMOVEM"
+            | "BLMOVEM"
+            | "ZMOVE"
+            | "BZMOVE"
+            | "ZMOVEMEMBER"
             | "BRPOPLPUSH"
             | "BLMPOP"
             | "BZPOPMIN"
@@ -166,13 +177,20 @@ impl Op {
             | "GEORADIUSBYMEMBER"
             | "GEORADIUS_RO"
             | "GEORADIUSBYMEMBER_RO" => None,
+            "MSETEX" => {
+                let n = integer(&self.args[0])
+                    .and_then(|v| usize::try_from(v).ok())
+                    .filter(|n| *n <= (a.len() - 1) / 2)
+                    .unwrap_or(0);
+                list(a[1..].iter().step_by(2).take(n).copied().collect())
+            }
             "MSET" | "MSETNX" => Some(a.into_iter().step_by(2).collect()),
             "DEL" | "UNLINK" | "EXISTS" | "TOUCH" | "MGET" | "PFCOUNT" | "PFMERGE" => list(a),
-            "RENAME" | "RENAMENX" | "SMOVE" | "LMOVE" | "RPOPLPUSH" | "ZRANGESTORE" => {
-                list(vec![a[0], a[1]])
-            }
+            "GEOSEARCHSTORE" | "RENAME" | "RENAMENX" | "LCS" | "SMOVE" | "LMOVE" | "RPOPLPUSH"
+            | "ZRANGESTORE" => list(vec![a[0], a[1]]),
             "SDIFF" | "SINTER" | "SUNION" | "SDIFFSTORE" | "SINTERSTORE" | "SUNIONSTORE" => list(a),
-            "SINTERCARD" | "ZUNION" | "ZINTER" | "ZDIFF" | "ZINTERCARD" => {
+            "SINTERCARD" | "SUNIONCARD" | "SDIFFCARD" | "ZUNION" | "ZINTER" | "ZDIFF"
+            | "ZINTERCARD" => {
                 let n = integer(&self.args[0])
                     .and_then(|x| usize::try_from(x).ok())
                     .unwrap_or(0);
@@ -194,7 +212,7 @@ impl Op {
                     list(v)
                 }
             }
-            "LMPOP" => {
+            "LMPOP" | "ZMPOP" => {
                 let n = integer(&self.args[0])
                     .and_then(|x| usize::try_from(x).ok())
                     .unwrap_or(0);
@@ -207,7 +225,9 @@ impl Op {
             "BLPOP" | "BRPOP" | "BZPOPMIN" | "BZPOPMAX" => {
                 list(a[..a.len().saturating_sub(1)].to_vec())
             }
-            "BLMOVE" | "BRPOPLPUSH" => list(a[..2.min(a.len())].to_vec()),
+            "BLMOVE" | "BRPOPLPUSH" | "LMOVEM" | "BLMOVEM" | "ZMOVE" | "BZMOVE" | "ZMOVEMEMBER" => {
+                list(a[..2.min(a.len())].to_vec())
+            }
             "BLMPOP" | "BZMPOP" => {
                 let n = integer(&self.args[1])
                     .and_then(|x| usize::try_from(x).ok())

@@ -563,3 +563,102 @@ fn read(name: &str, a: &Args, s: &(impl Dataset + ?Sized)) -> Result<R, R> {
         _ => Err(R::err(SYNTAX)),
     }
 }
+
+pub(super) fn move_members(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R, R> {
+    let mut condition = None;
+    let mut members = None;
+    let mut bounds = None;
+    let mut rev = false;
+    let mut count = 1;
+    if name == "ZMOVEMEMBER" {
+        let mut i = 2;
+        while i < a.len() {
+            match a[i].to_ascii_uppercase().as_slice() {
+                b"NX" | b"XX" if condition.is_none() => {
+                    condition = Some(a[i].eq_ignore_ascii_case(b"XX"));
+                    i += 1;
+                }
+                b"MEMBERS" if members.is_none() => {
+                    let n = a
+                        .get(i + 1)
+                        .and_then(|v| rr_kernel::integer(v))
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| R::err("ERR numMembers should be greater than 0"))?
+                        as usize;
+                    i += 2;
+                    members = Some(a.get(i..i + n).ok_or_else(|| R::err(SYNTAX))?);
+                    i += n;
+                }
+                _ => return Err(R::err(SYNTAX)),
+            }
+        }
+        if members.is_none() {
+            return Err(R::err(SYNTAX));
+        }
+    } else {
+        let mut i = 3;
+        match a[2].to_ascii_uppercase().as_slice() {
+            b"MIN" => {}
+            b"MAX" => rev = true,
+            b"BYSCORE" if name == "ZMOVE" && a.len() >= 5 => {
+                bounds = Some((score_bound(&a[3])?, score_bound(&a[4])?));
+                count = usize::MAX;
+                i = 5;
+            }
+            _ => return Err(R::err(SYNTAX)),
+        }
+        if name == "BZMOVE" {
+            super::blocking::parse_timeout(&a[3])?;
+            i += 1;
+        }
+        match &a[i..] {
+            [] => {}
+            [k, n] if k.eq_ignore_ascii_case(b"COUNT") => {
+                let n = rr_kernel::integer(n).unwrap_or(0);
+                if n <= 0 {
+                    return Err(R::err("ERR count should be greater than 0"));
+                }
+                count = n as usize;
+            }
+            _ => return Err(R::err(SYNTAX)),
+        }
+    }
+    let (mut source, ttl, _) = load(s, &a[0])?;
+    if source.is_empty() || a[0] == a[1] {
+        return Ok(R::Abort);
+    }
+    let (mut dest, deadline, _) = load(s, &a[1])?;
+    let mut dest_changed = false;
+    let mut out = vec![];
+    if let Some(keys) = members {
+        for key in keys {
+            if condition.is_some_and(|xx| dest.contains_key(key) != xx) {
+                continue;
+            }
+            if let Some(score) = source.remove(key) {
+                dest_changed |= dest.insert(key.clone(), score) != Some(score);
+                out.push(R::Array(vec![R::Bulk(key.clone()), R::Double(score)]));
+            }
+        }
+    } else {
+        for (k, score) in sorted(&source, rev)
+            .into_iter()
+            .filter(|(_, v)| {
+                bounds.is_none_or(|(lo, hi)| score_ok_min(*v, lo) && score_ok_max(*v, hi))
+            })
+            .take(count)
+        {
+            source.remove(&k);
+            dest_changed |= dest.insert(k.clone(), score) != Some(score);
+            out.push(R::Array(vec![R::Bulk(k), R::Double(score)]));
+        }
+    }
+    if out.is_empty() {
+        return Ok(R::Abort);
+    }
+    save(s, &a[0], source, ttl);
+    if dest_changed {
+        save(s, &a[1], dest, deadline);
+    }
+    Ok(R::Array(out))
+}

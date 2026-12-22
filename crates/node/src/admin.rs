@@ -1,5 +1,6 @@
 mod clock;
 mod config_info;
+mod discovery;
 
 use rr_commands::Op;
 use rr_engine::Engine;
@@ -112,6 +113,9 @@ impl Admin {
             ("requirepass", ""),
             ("maxmemory", "0"),
             ("maxmemory-policy", "noeviction"),
+            ("zset-max-listpack-entries", "128"),
+            ("set-max-intset-entries", "512"),
+            ("list-max-ziplist-size", "-2"),
             ("lua-time-limit", "5000"),
             ("tcp-keepalive", "300"),
             ("dir", "."),
@@ -148,6 +152,14 @@ impl Admin {
             config.insert(k.to_string(), v.as_bytes().to_vec());
         }
         config.extend(extra);
+        config.insert(
+            "appendonly".into(),
+            if engine.aof_enabled() {
+                b"yes".to_vec()
+            } else {
+                b"no".to_vec()
+            },
+        );
         let maxmemory = config
             .get("maxmemory")
             .and_then(|v| rr_engine::parse_memory_bytes(v))
@@ -266,21 +278,7 @@ impl Admin {
             }
         }
         if first.as_slice() == b"ROLE" && a.len() == 1 {
-            return Some(if self.replica.load(Ordering::Acquire) {
-                Reply::Array(vec![
-                    Reply::bulk("slave"),
-                    Reply::bulk("127.0.0.1"),
-                    Reply::Int(0),
-                    Reply::bulk("connected"),
-                    Reply::Int(0),
-                ])
-            } else {
-                Reply::Array(vec![
-                    Reply::bulk("master"),
-                    Reply::Int(0),
-                    Reply::Array(vec![]),
-                ])
-            });
+            return Some(self.role());
         }
         let cmd = &a[0];
         if cmd.eq_ignore_ascii_case(b"REPLCONF")
@@ -501,31 +499,20 @@ impl Admin {
             b"INFO" => crate::command_meta::info(compat, &a[2..]),
             b"DOCS" => crate::command_meta::docs(compat, &a[2..]),
             b"LIST" if a.len() == 2 => crate::command_meta::list(compat),
+            b"LIST"
+                if a.len() == 5
+                    && a[2].eq_ignore_ascii_case(b"FILTERBY")
+                    && a[3].eq_ignore_ascii_case(b"PATTERN") =>
+            {
+                let mut list = crate::command_meta::list(compat);
+                if let Reply::Array(names) = &mut list {
+                    let pattern = a[4].to_ascii_lowercase();
+                    names.retain(|k| matches!(k,Reply::Bulk(k) if config_info::glob(&pattern,&k.to_ascii_lowercase())));
+                }
+                list
+            }
             b"GETKEYS" | b"GETKEYSANDFLAGS" if a.len() >= 3 => {
-                let args = a[3..].to_vec();
-                let Ok(op) = Op::parse([a[2].clone()].into_iter().chain(args).collect()) else {
-                    return Reply::err("ERR Invalid command specified");
-                };
-                let Some(keys) = op.keys() else {
-                    return Reply::err("ERR Invalid command specified");
-                };
-                if keys.is_empty() {
-                    return Reply::err("ERR Invalid arguments specified for command");
-                }
-                if sub.as_slice() == b"GETKEYS" {
-                    Reply::Array(keys.into_iter().map(|k| Reply::Bulk(k.to_vec())).collect())
-                } else {
-                    Reply::Array(
-                        keys.into_iter()
-                            .map(|k| {
-                                Reply::Array(vec![
-                                    Reply::Bulk(k.to_vec()),
-                                    Reply::Array(vec![Reply::bulk("RW")]),
-                                ])
-                            })
-                            .collect(),
-                    )
-                }
+                discovery::keys(&a[2..], sub == b"GETKEYSANDFLAGS", compat)
             }
             b"HELP" => Reply::Array(vec![
                 Reply::bulk("COMMAND <subcommand> [<arg> [value] [opt] ...]. Subcommands are:"),

@@ -146,6 +146,7 @@ pub(crate) struct Client {
     authed: bool,
     sink: Option<Arc<dyn PushSink>>,
     channels: BTreeSet<Vec<u8>>,
+    shard_channels: BTreeSet<Vec<u8>>,
     patterns: BTreeSet<Vec<u8>>,
     cluster: Option<Arc<cluster::Cluster>>,
     flags: Arc<ClientFlags>,
@@ -176,6 +177,7 @@ impl Client {
             authed,
             sink: None,
             channels: BTreeSet::new(),
+            shard_channels: BTreeSet::new(),
             patterns: BTreeSet::new(),
             cluster,
             flags,
@@ -196,6 +198,7 @@ impl Client {
     fn refresh_fast_ok(&mut self) {
         self.fast_ok = !self.session.in_multi()
             && self.channels.is_empty()
+            && self.shard_channels.is_empty()
             && self.patterns.is_empty()
             && self.cluster.is_none()
             && self.authed
@@ -215,6 +218,7 @@ impl Drop for Client {
     fn drop(&mut self) {
         self.admin.unregister_acl_client(self.id);
         self.admin.engine.pubsub().disconnect(self.id);
+        self.admin.engine.shard_pubsub().disconnect(self.id);
     }
 }
 impl rr_transport::Client for Client {
@@ -303,12 +307,16 @@ impl rr_transport::Client for Client {
             };
         };
         if !self.session.in_multi() {
-            let subscribed = !self.channels.is_empty() || !self.patterns.is_empty();
+            let subscribed = !self.channels.is_empty()
+                || !self.patterns.is_empty()
+                || !self.shard_channels.is_empty();
             if subscribed
                 && self.session.protocol == 2
                 && !matches!(
                     name.as_ref(),
                     "SUBSCRIBE"
+                        | "SSUBSCRIBE"
+                        | "SUNSUBSCRIBE"
                         | "UNSUBSCRIBE"
                         | "PSUBSCRIBE"
                         | "PUNSUBSCRIBE"
@@ -441,7 +449,9 @@ impl rr_transport::Client for Client {
             }
         }
         if !self.session.in_multi() {
-            let subscribed = !self.channels.is_empty() || !self.patterns.is_empty();
+            let subscribed = !self.channels.is_empty()
+                || !self.patterns.is_empty()
+                || !self.shard_channels.is_empty();
             if subscribed && self.session.protocol == 2 && name.as_ref() == "PING" {
                 let msg = args.get(1).cloned().unwrap_or_default();
                 return (
@@ -575,7 +585,13 @@ impl rr_transport::Client for Client {
             }
             if matches!(
                 name.as_ref(),
-                "SUBSCRIBE" | "UNSUBSCRIBE" | "PSUBSCRIBE" | "PUNSUBSCRIBE" | "PUBSUB"
+                "SUBSCRIBE"
+                    | "SSUBSCRIBE"
+                    | "SUNSUBSCRIBE"
+                    | "UNSUBSCRIBE"
+                    | "PSUBSCRIBE"
+                    | "PUNSUBSCRIBE"
+                    | "PUBSUB"
             ) && let Some(r) = self.pubsub_command(name.as_ref(), &args)
             {
                 self.refresh_fast_ok();
@@ -630,7 +646,18 @@ impl rr_transport::Client for Client {
             let info = client_info(self.id, "exec", &self.user, self.session.protocol);
             self.session.backend_mut().client_info = info;
         }
-        let r = self.session.request(args);
+        let stream_map =
+            self.session.protocol == 3 && matches!(name.as_ref(), "XREAD" | "XREADGROUP");
+        let mut r = self.session.request(args);
+        if stream_map && let Reply::Array(rows) = r {
+            let mut flat = Vec::with_capacity(rows.len() * 2);
+            for row in rows {
+                if let Reply::Array(pair) = row {
+                    flat.extend(pair);
+                }
+            }
+            r = Reply::Map(flat);
+        }
         self.refresh_fast_ok();
         set_proto(self, p);
         (r, self.session.quit)

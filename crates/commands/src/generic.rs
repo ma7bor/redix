@@ -229,6 +229,14 @@ fn replace_star(pattern: &[u8], elem: &[u8]) -> Vec<u8> {
 }
 fn lookup_pattern(s: &mut (impl Dataset + ?Sized), pattern: &[u8], elem: &[u8]) -> Option<Vec<u8>> {
     if let Some(pos) = pattern.windows(2).position(|w| w == b"->") {
+        if pos + 2 == pattern.len() {
+            let entry = s.view(&replace_star(pattern, elem))?;
+            return if let Data::String(b) = &entry.data {
+                Some(b.to_vec())
+            } else {
+                None
+            };
+        }
         let keypat = &pattern[..pos];
         let fieldpat = &pattern[pos + 2..];
         let key = replace_star(keypat, elem);
@@ -299,6 +307,7 @@ pub fn sort(s: &mut (impl Dataset + ?Sized), a: &Args, _t: i64, readonly: bool) 
             _ => return Err(R::err(SYNTAX)),
         }
     }
+    let nosort = by.as_ref().is_some_and(|b| !b.contains(&b'*'));
     let mut elems: Vec<Vec<u8>> = match s.get(key) {
         None => vec![],
         Some(Entry {
@@ -311,18 +320,24 @@ pub fn sort(s: &mut (impl Dataset + ?Sized), a: &Args, _t: i64, readonly: bool) 
         Some(Entry {
             data: Data::Zset(m),
             ..
-        }) => m.into_keys().collect(),
+        }) => {
+            if !nosort {
+                m.into_keys().collect()
+            } else {
+                let mut scored: Vec<_> = m.into_iter().collect();
+                scored.sort_by(|a, b| a.1.total_cmp(&b.1));
+                scored.into_iter().map(|(k, _)| k).collect()
+            }
+        }
         _ => return Err(R::err(WRONG)),
     };
-    let nosort = by
-        .as_ref()
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"nosort"));
     if !nosort {
         let mut keyed: Vec<(Vec<u8>, Vec<u8>)> = elems
             .into_iter()
             .map(|e| {
                 let weight = match &by {
-                    Some(pat) => lookup_pattern(s, pat, &e).unwrap_or_default(),
+                    Some(pat) => lookup_pattern(s, pat, &e)
+                        .unwrap_or_else(|| if alpha { Vec::new() } else { vec![b'0'] }),
                     None => e.clone(),
                 };
                 (e, weight)
@@ -342,7 +357,11 @@ pub fn sort(s: &mut (impl Dataset + ?Sized), a: &Args, _t: i64, readonly: bool) 
                     })?;
                 numeric.push((e, n));
             }
-            numeric.sort_by(|(_, x), (_, y)| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+            numeric.sort_by(|(a, x), (b, y)| {
+                x.partial_cmp(y)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(b))
+            });
             keyed = numeric.into_iter().map(|(e, _)| (e, Vec::new())).collect();
         }
         if desc {
@@ -353,15 +372,11 @@ pub fn sort(s: &mut (impl Dataset + ?Sized), a: &Args, _t: i64, readonly: bool) 
         elems.reverse();
     }
     if let Some((off, cnt)) = limit {
-        if off < 0 {
-            elems.clear();
-        } else {
-            elems = elems
-                .into_iter()
-                .skip(off as usize)
-                .take(if cnt < 0 { usize::MAX } else { cnt as usize })
-                .collect();
-        }
+        elems = elems
+            .into_iter()
+            .skip(off.max(0) as usize)
+            .take(if cnt < 0 { usize::MAX } else { cnt as usize })
+            .collect();
     }
     let mut output: Vec<Option<Vec<u8>>> = vec![];
     if gets.is_empty() {

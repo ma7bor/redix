@@ -13,21 +13,25 @@ pub(crate) const WRITE_BLOCK: u8 = 2;
 
 impl Engine {
     pub(crate) fn refresh_fast_blocked(&self) {
-        let mut bits = 0u8;
-        if self.memory_enabled()
-            || self.clock.enabled()
-            || self.loading.load(std::sync::atomic::Ordering::Acquire)
-        {
-            bits |= READ_BLOCK;
-        }
-        if self.journal.is_some() || self.feed.active() {
-            bits |= WRITE_BLOCK;
-        }
-        if self.fast_modules.load(std::sync::atomic::Ordering::Relaxed) {
-            bits |= READ_BLOCK | WRITE_BLOCK;
-        }
-        self.fast_blocked
-            .store(bits, std::sync::atomic::Ordering::Release);
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        // Recompute on competing state transitions, so a stale refresh cannot
+        // re-enable the borrowed write path after the AOF cut.
+        let _ = self.fast_blocked.fetch_update(AcqRel, Acquire, |_| {
+            let mut bits = 0u8;
+            if self.memory_enabled()
+                || self.clock.enabled()
+                || self.loading.load(std::sync::atomic::Ordering::Acquire)
+            {
+                bits |= READ_BLOCK;
+            }
+            if self.journal.get().is_some() || self.feed.active() {
+                bits |= WRITE_BLOCK;
+            }
+            if self.fast_modules.load(std::sync::atomic::Ordering::Relaxed) {
+                bits |= READ_BLOCK | WRITE_BLOCK;
+            }
+            Some(bits)
+        });
     }
 
     /// Permanently disable borrowed GET/SET handling once a module registers
@@ -96,7 +100,7 @@ impl Connection {
         }
         let hash = rr_kernel::key_hash_with_seed(seed, db, key);
         let shard = owner_hash(hash, self.engine.shards.len());
-        let guard = self.engine.shards[shard].read().unwrap();
+        let guard = self.engine.shards[shard].read_short();
         let result = match guard.lookup_handle_hashed(db, key, hash) {
             None => FastRead::Missing,
             Some(handle) => {
@@ -150,7 +154,15 @@ impl Connection {
         }
         let hash = rr_kernel::key_hash_with_seed(seed, db, key);
         let shard = owner_hash(hash, engine.shards.len());
-        let mut guard = engine.shards[shard].write().unwrap();
+        let mut guard = engine.shards[shard].write_short();
+        // Revalidate admission under the shard lock across persistence and feed cuts.
+        if engine
+            .fast_blocked
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+        {
+            return false;
+        }
         guard.replace_string_hashed(db, key, value, hash);
         drop(guard);
         engine.notify_change_fast();

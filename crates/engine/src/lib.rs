@@ -47,14 +47,18 @@ fn owner(id: &Id, n: usize) -> usize {
 type KeyspaceHook = (fn(u8, &[u8], &str), fn() -> bool);
 pub struct Engine {
     shards: Vec<Arc<Shard>>,
-    journal: Option<FileJournal>,
-    aof: bool,
+    journal: std::sync::OnceLock<FileJournal>,
+    native_journal: bool,
     feed: rr_replication::Feed,
     replica: Arc<std::sync::atomic::AtomicBool>,
     pubsub: Arc<PubSub>,
+    shard_pubsub: Arc<PubSub>,
     acl: Arc<Acl>,
     scripts: Arc<ScriptHub>,
     extras: std::sync::Mutex<Vec<Vec<u8>>>,
+    upstream_offset: std::sync::atomic::AtomicU64,
+    saved_changes: std::sync::atomic::AtomicU64,
+    upstream_connected: std::sync::atomic::AtomicBool,
     upstream_stop: std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     notify: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     blockers: std::sync::atomic::AtomicUsize,
@@ -112,14 +116,18 @@ impl Engine {
         }
         Ok(Arc::new(Self {
             shards,
-            journal,
-            aof: false,
+            native_journal: journal.is_some(),
+            journal: journal.map(std::sync::OnceLock::from).unwrap_or_default(),
             feed,
             replica: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pubsub: Arc::new(PubSub::default()),
+            shard_pubsub: Arc::new(PubSub::default()),
             acl: Arc::new(Acl::default()),
             scripts: Arc::new(ScriptHub::default()),
             extras: std::sync::Mutex::new(Vec::new()),
+            upstream_offset: Default::default(),
+            saved_changes: Default::default(),
+            upstream_connected: Default::default(),
             upstream_stop: std::sync::Mutex::new(None),
             notify: Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
             blockers: std::sync::atomic::AtomicUsize::new(0),
@@ -150,6 +158,9 @@ impl Engine {
             aof_woff: 0,
         }
     }
+    pub fn shard_pubsub(&self) -> &Arc<PubSub> {
+        &self.shard_pubsub
+    }
     pub fn pubsub(&self) -> &Arc<PubSub> {
         &self.pubsub
     }
@@ -160,7 +171,7 @@ impl Engine {
         &self.scripts
     }
     pub fn aof_enabled(&self) -> bool {
-        self.aof
+        !self.native_journal && self.journal.get().is_some()
     }
     pub fn set_lua_time_limit(&self, ms: u64) {
         self.lua_time_limit_ms
@@ -194,7 +205,7 @@ impl Engine {
         self.feed.count_acks_at(target, true)
     }
     pub fn local_aof_synced(&self, target: u64) -> bool {
-        self.aof && self.journal.as_ref().is_some_and(|j| j.durable(target))
+        self.aof_enabled() && self.journal.get().is_some_and(|j| j.durable(target))
     }
     pub fn request_replica_ack(&self) -> bool {
         self.feed.request_ack()
@@ -216,10 +227,10 @@ impl Engine {
         self.feed.wait_acks(target, required, timeout, true)
     }
     pub fn wait_local_aof(&self, target: u64, timeout: Option<std::time::Duration>) -> bool {
-        self.aof
+        self.aof_enabled()
             && self
                 .journal
-                .as_ref()
+                .get()
                 .is_some_and(|j| j.wait_durable(target, timeout))
     }
     pub fn all_keys(&self) -> Vec<(u8, Vec<u8>)> {
@@ -264,7 +275,19 @@ impl Engine {
         }
     }
     pub fn replication_offset(&self) -> u64 {
-        self.feed.offset()
+        if self.is_replica() {
+            self.upstream_offset
+                .load(std::sync::atomic::Ordering::Acquire)
+        } else {
+            self.feed.offset()
+        }
+    }
+    pub fn upstream_connected(&self) -> bool {
+        self.upstream_connected
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub fn replica_offset(&self, peer: std::net::SocketAddr) -> Option<u64> {
+        self.feed.peer_offset(peer)
     }
 
     pub fn publish_local(&self, channel: &[u8], message: &[u8]) -> i64 {
@@ -342,7 +365,8 @@ impl Connection {
             "BLPOP" | "BRPOP" | "BZPOPMIN" | "BZPOPMAX" => {
                 op.args.last().map(Vec::as_slice).unwrap_or(b"")
             }
-            "BLMOVE" => op.args.get(4).map(Vec::as_slice).unwrap_or(b""),
+            "BZMOVE" => op.args.get(3).map(Vec::as_slice).unwrap_or(b""),
+            "BLMOVE" | "BLMOVEM" => op.args.get(4).map(Vec::as_slice).unwrap_or(b""),
             "BRPOPLPUSH" => op.args.get(2).map(Vec::as_slice).unwrap_or(b""),
             "BLMPOP" | "BZMPOP" => op.args.first().map(Vec::as_slice).unwrap_or(b""),
             _ => return Reply::err("ERR syntax error"),
@@ -375,7 +399,7 @@ impl Connection {
                 args: op.args.clone(),
             };
             let reply = self.execute_as(user, db, vec![next], false);
-            if !matches!(reply, Reply::Abort) {
+            if !matches!(reply, Reply::Abort) || (op.name == "BZMOVE" && op.args[0] == op.args[1]) {
                 return reply;
             }
             let remaining = match deadline {
@@ -473,6 +497,11 @@ impl Connection {
             return reply;
         }
         let mut guard = self.engine.shards[idx].write().unwrap();
+        // A runtime AOF cut may have completed while this operation waited.
+        if self.engine.journal.get().is_some() {
+            drop(guard);
+            return self.batch_as(user, db, vec![op], false, acl_prechecked);
+        }
         let s = &mut *guard;
         if clock_view.trusted {
             s.sweep(clock_view.now());
@@ -525,7 +554,7 @@ impl Connection {
         if !exec
             && ops.len() == 1
             && let Some(key) = ops[0].single_key()
-            && self.engine.journal.is_none()
+            && self.engine.journal.get().is_none()
             && !self.engine.memory_enabled()
             && !self
                 .engine
@@ -669,14 +698,13 @@ impl Connection {
         let repl_filtered = filter_prop(2);
         let aof_changes = aof_filtered.as_ref().unwrap_or(&changes);
         let repl_changes = repl_filtered.as_ref().unwrap_or(&changes);
-        let aof_frame: Option<Arc<[u8]>> =
-            if engine.aof && engine.journal.is_some() && !aof_changes.is_empty() {
-                Some(Arc::from(rr_persistence::aof::encode(aof_changes)))
-            } else {
-                None
-            };
-        let submission = if let Some(j) = &engine.journal {
-            let submitted = if engine.aof {
+        let aof_frame: Option<Arc<[u8]>> = if engine.aof_enabled() && !aof_changes.is_empty() {
+            Some(Arc::from(rr_persistence::aof::encode(aof_changes)))
+        } else {
+            None
+        };
+        let submission = if let Some(j) = engine.journal.get() {
+            let submitted = if engine.aof_enabled() {
                 aof_frame.clone().map(|frame| j.submit_raw(frame))
             } else if aof_changes.is_empty() {
                 None
@@ -691,7 +719,7 @@ impl Connection {
         } else {
             None
         };
-        let aof_sequence = if engine.aof {
+        let aof_sequence = if engine.aof_enabled() {
             submission.as_ref().map(|submission| submission.sequence)
         } else {
             None

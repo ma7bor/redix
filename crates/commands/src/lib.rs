@@ -51,16 +51,20 @@ pub trait ScriptHost {
     type Error;
     fn invoke(&mut self, cmd: Command<'_>) -> Result<Self::Output, Self::Error>;
 }
+mod array;
 mod blocking;
 mod compat;
 mod generic;
 mod geo;
 mod hash;
 mod hll;
+mod lcs;
 mod list;
 mod operation;
 mod set;
+mod set_expire;
 mod stream;
+mod string_extensions;
 mod strings;
 mod zset;
 pub use blocking::{WaitAofSpec, WaitSpec, parse_wait_args, parse_waitaof_args};

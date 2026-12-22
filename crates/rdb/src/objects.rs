@@ -265,6 +265,9 @@ fn decode_array(r: &mut &[u8]) -> io::Result<DecodedObject> {
             }
             _ => return Err(bad()),
         };
+        if elements.last().is_some_and(|(i, _)| *i >= idx) {
+            return Err(bad());
+        }
         elements.push((idx, value));
     }
     Ok(DecodedObject::plain(Data::Array(ArrayData {
@@ -275,33 +278,52 @@ fn decode_array(r: &mut &[u8]) -> io::Result<DecodedObject> {
 }
 
 fn decode_set_ttl(tag: u8, r: &mut &[u8]) -> io::Result<DecodedObject> {
-    if tag == 35 {
-        let _min_expire = i64::from_le_bytes(take(r)?);
-        let n = count(r)?;
-        let mut set = std::collections::BTreeSet::new();
-        for _ in 0..n {
-            let ttl = count(r)?;
-            let member = string(r)?;
-            if _min_expire as u64 > i64::MAX as u64 {
-                return Err(bad());
-            }
-            let _ = ttl;
-            set.insert(member);
-        }
-        return Ok(DecodedObject::plain(Data::Set(set)));
-    }
-    let _min_expire = i64::from_le_bytes(take(r)?);
-    let blob = string(r)?;
-    let items = super::packed::unpack(&blob)?;
-    if items.len() % 2 != 0 {
+    const MAX: i64 = (1 << 48) - 1;
+    let min = i64::from_le_bytes(take(r)?);
+    if !(0..=MAX).contains(&min) {
         return Err(bad());
     }
     let mut set = std::collections::BTreeSet::new();
-    for pair in items.chunks_exact(2) {
-        let _ = listpack_i64(&pair[1])?;
-        set.insert(pair[0].clone());
+    let mut ttls = BTreeMap::new();
+    let mut add = |m: Vec<u8>, t: i64| -> io::Result<()> {
+        if !(0..=MAX).contains(&t) {
+            return Err(bad());
+        }
+        if t > 0 {
+            ttls.insert(m.clone(), t);
+        }
+        if !set.insert(m) {
+            return Err(bad());
+        }
+        Ok(())
+    };
+    if tag == 35 {
+        let n = count(r)?;
+        for _ in 0..n {
+            let delta = i64::try_from(count(r)?).map_err(|_| bad())?;
+            let ttl = if delta == 0 {
+                0
+            } else {
+                min.checked_add(delta - 1).ok_or_else(bad)?
+            };
+            add(string(r)?, ttl)?;
+        }
+    } else {
+        let items = super::packed::unpack(&string(r)?)?;
+        if !items.len().is_multiple_of(2) {
+            return Err(bad());
+        }
+        for pair in items.chunks_exact(2) {
+            add(pair[0].clone(), listpack_i64(&pair[1])?)?;
+        }
     }
-    Ok(DecodedObject::plain(Data::Set(set)))
+    if set.is_empty() {
+        return Err(bad());
+    }
+    Ok(DecodedObject {
+        data: Data::Set(set),
+        field_ttls: ttls,
+    })
 }
 
 pub(crate) fn encode(data: &Data, ttls: &BTreeMap<Vec<u8>, i64>, v: &mut Vec<u8>) {
@@ -314,8 +336,15 @@ pub(crate) fn encode(data: &Data, ttls: &BTreeMap<Vec<u8>, i64>, v: &mut Vec<u8>
             }
         }
         Data::Set(s) => {
+            let min = ttls.values().min().copied();
+            if let Some(base) = min {
+                v.extend_from_slice(&base.to_le_bytes());
+            }
             size(v, s.len());
             for x in s {
+                if let Some(base) = min {
+                    size(v, ttls.get(x).map_or(0, |d| (*d - base + 1) as usize));
+                }
                 bytes(v, x);
             }
         }
@@ -397,6 +426,7 @@ pub(crate) fn object_type(data: &Data, ttls: &BTreeMap<Vec<u8>, i64>) -> u8 {
     match data {
         Data::String(_) => 0,
         Data::List(_) => 1,
+        Data::Set(_) if !ttls.is_empty() => 35,
         Data::Set(_) => 2,
         Data::Hash(_) => {
             if ttls.is_empty() {

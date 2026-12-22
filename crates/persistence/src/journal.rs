@@ -25,8 +25,19 @@ pub struct Submission {
     pub ack: Receiver<()>,
     pub sequence: u64,
 }
+struct Writer(Option<thread::JoinHandle<()>>);
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            let _ = worker.join();
+        }
+    }
+}
 pub struct Journal {
+    // Field drop order matters. Close the queue before joining, so all accepted
+    // records drain and the exclusive file lock is released before reopen.
     tx: SyncSender<Record>,
+    _writer: Writer,
     shared: Arc<Shared>,
     next: Mutex<u64>,
 }
@@ -76,6 +87,30 @@ impl Journal {
             replay(bincode::deserialize(&data).map_err(|_| invalid())?);
         }
         Self::writer(file, false, |f| f.sync_data())
+    }
+    pub fn create_aof(path: &Path, preamble: &[u8]) -> io::Result<Self> {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(format!(".{}.new", std::process::id()));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .append(true)
+            .open(&tmp)?;
+        let result = (|| {
+            file.try_lock()?;
+            file.write_all(preamble)?;
+            file.sync_all()?;
+            let log = Self::writer(file, true, |f| f.sync_data())?;
+            std::fs::hard_link(&tmp, path)?;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            std::fs::File::open(parent)?.sync_all()?;
+            Ok(log)
+        })();
+        let _ = std::fs::remove_file(&tmp);
+        result
     }
     pub fn open_aof(
         path: &Path,
@@ -188,7 +223,7 @@ impl Journal {
         });
         let worker = shared.clone();
         let (tx, rx) = sync_channel::<Record>(128);
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("journal".into())
             .spawn(move || {
                 while let Ok(first) = rx.recv() {
@@ -234,6 +269,7 @@ impl Journal {
             })?;
         Ok(Self {
             tx,
+            _writer: Writer(Some(handle)),
             shared,
             next: Mutex::new(0),
         })

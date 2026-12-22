@@ -3,22 +3,27 @@ use rr_kernel::{Args, Reply as R};
 use rr_keyspace::{Data, Entry};
 use std::collections::BTreeSet;
 type Set = BTreeSet<Vec<u8>>;
-fn load(s: &mut (impl Dataset + ?Sized), k: &[u8]) -> Result<(Set, Option<i64>, bool), R> {
+fn load(s: &mut (impl Dataset + ?Sized), k: &[u8]) -> Result<(Set, Option<i64>, bool, Ttls), R> {
     match s.get(k) {
-        None => Ok((BTreeSet::new(), None, false)),
+        None => Ok((BTreeSet::new(), None, false, Ttls::new())),
         Some(Entry {
             data: Data::Set(m),
             deadline,
+            field_ttls,
             ..
-        }) => Ok((m, deadline, true)),
+        }) => Ok((m, deadline, true, field_ttls)),
         _ => Err(R::err(WRONG)),
     }
 }
-fn save(s: &mut (impl Dataset + ?Sized), k: &[u8], m: Set, deadline: Option<i64>) {
+type Ttls = std::collections::BTreeMap<Vec<u8>, i64>;
+fn save(s: &mut (impl Dataset + ?Sized), k: &[u8], m: Set, deadline: Option<i64>, mut ttls: Ttls) {
     if m.is_empty() {
         s.put(k, None)
     } else {
-        s.put(k, Some(Entry::with_deadline(Data::Set(m), deadline)))
+        ttls.retain(|x, _| m.contains(x));
+        let mut e = Entry::with_deadline(Data::Set(m), deadline);
+        e.field_ttls = ttls;
+        s.put(k, Some(e))
     }
 }
 fn load_set(s: &mut (impl Dataset + ?Sized), k: &[u8]) -> Result<Set, R> {
@@ -53,13 +58,13 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
             }
             if let Some(dest) = dest {
                 let len = result.len();
-                save(s, dest, result, None);
+                save(s, dest, result, None, Ttls::new());
                 Ok(R::number(len))
             } else {
                 Ok(R::Set(result.into_iter().map(R::Bulk).collect()))
             }
         }
-        "SINTERCARD" => {
+        "SINTERCARD" | "SUNIONCARD" | "SDIFFCARD" => {
             let numkeys = num(&a[0])?;
             if numkeys <= 0 {
                 return Err(R::err("ERR numkeys should be greater than 0"));
@@ -83,7 +88,11 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
             let mut result = load_set(s, &a[1])?;
             for key in &a[2..1 + n] {
                 let other = load_set(s, key)?;
-                result.retain(|x| other.contains(x));
+                match name {
+                    "SUNIONCARD" => result.extend(other),
+                    "SDIFFCARD" => result.retain(|x| !other.contains(x)),
+                    _ => result.retain(|x| other.contains(x)),
+                }
             }
             let len = if limit > 0 {
                 result.len().min(limit)
@@ -97,7 +106,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
             let refs: Vec<&[u8]> = a.iter().map(Vec::as_slice).collect();
             let opts = scan_options(&refs, 2, false, false)?;
             let (pattern, count) = (opts.pattern, opts.count);
-            let (m, _, _) = load(s, k)?;
+            let (m, _, _, _) = load(s, k)?;
             let items: Vec<Vec<u8>> = m
                 .into_iter()
                 .filter(|x| pattern.as_ref().is_none_or(|p| glob(p, x)))
@@ -119,9 +128,9 @@ fn run_mut(
     t: i64,
 ) -> Result<R, R> {
     if matches!(name, "SCARD" | "SISMEMBER" | "SMISMEMBER" | "SMEMBERS") {
-        return read(name, a, s);
+        return read(name, a, s, t);
     }
-    let (mut m, deadline, exists) = load(s, k)?;
+    let (mut m, deadline, exists, mut ttls) = load(s, k)?;
     match name {
         "SADD" | "SREM" => {
             let count = a[1..]
@@ -137,7 +146,7 @@ fn run_mut(
             if count == 0 {
                 return Ok(R::Int(0));
             }
-            save(s, k, m, deadline);
+            save(s, k, m, deadline, ttls);
             Ok(R::number(count))
         }
         "SPOP" => {
@@ -170,13 +179,13 @@ fn run_mut(
                     for x in &picked {
                         m.remove(x);
                     }
-                    save(s, k, m, deadline);
+                    save(s, k, m, deadline, ttls);
                     Ok(R::Array(picked.into_iter().map(R::Bulk).collect()))
                 }
                 None => {
                     let x = items.remove(0);
                     m.remove(&x);
-                    save(s, k, m, deadline);
+                    save(s, k, m, deadline, ttls);
                     Ok(R::Bulk(x))
                 }
             }
@@ -230,32 +239,48 @@ fn run_mut(
                 m.insert(member.clone());
                 return Ok(R::Int(1));
             }
-            save(s, source, m, deadline);
-            let (mut dm, ddeadline, _de) = load(s, dest)?;
+            let (mut dm, ddeadline, _, mut dest_ttls) = load(s, dest)?;
+            if let Some(d) = ttls.remove(member) {
+                dest_ttls.insert(member.clone(), d);
+            } else {
+                dest_ttls.remove(member);
+            }
             dm.insert(member.clone());
-            save(s, dest, dm, ddeadline);
+            save(s, source, m, deadline, ttls);
+            save(s, dest, dm, ddeadline, dest_ttls);
             Ok(R::Int(1))
         }
         _ => Err(R::err(SYNTAX)),
     }
 }
-fn read(name: &str, a: &Args, s: &(impl Dataset + ?Sized)) -> Result<R, R> {
+fn read(name: &str, a: &Args, s: &(impl Dataset + ?Sized), now: i64) -> Result<R, R> {
     let empty = Set::new();
-    let m = match s.view(&a[0]).map(|e| &e.data) {
+    let e = s.view(&a[0]);
+    let m = match e.map(|e| &e.data) {
         None => &empty,
         Some(Data::Set(m)) => m,
         _ => return Err(R::err(WRONG)),
     };
+    let ttls = e.map(|v| &v.field_ttls).filter(|v| !v.is_empty());
+    let alive = |x: &Vec<u8>| ttls.and_then(|d| d.get(x)).is_none_or(|t| *t >= now);
     match name {
-        "SCARD" => Ok(R::number(m.len())),
-        "SISMEMBER" => Ok(R::Int(m.contains(&a[1]) as i64)),
+        "SCARD" => Ok(R::number(
+            m.len() - ttls.map_or(0, |d| d.values().filter(|t| **t < now).count()),
+        )),
+        "SISMEMBER" => Ok(R::Int((m.contains(&a[1]) && alive(&a[1])) as i64)),
         "SMISMEMBER" => Ok(R::Array(
             a[1..]
                 .iter()
-                .map(|x| R::Int(m.contains(x) as i64))
+                .map(|x| R::Int((m.contains(x) && alive(x)) as i64))
                 .collect(),
         )),
-        "SMEMBERS" => Ok(R::Set(m.iter().cloned().map(R::Bulk).collect())),
+        "SMEMBERS" => Ok(R::Set(
+            m.iter()
+                .filter(|x| alive(x))
+                .cloned()
+                .map(R::Bulk)
+                .collect(),
+        )),
 
         _ => Err(R::err(SYNTAX)),
     }

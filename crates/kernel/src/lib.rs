@@ -121,19 +121,13 @@ fn key_hash_generic(mut h: u64, key: &[u8]) -> u64 {
 #[inline(always)]
 pub fn extend_bytes(dst: &mut Vec<u8>, src: &[u8]) {
     if src.len() == 64 {
-        let part: [u8; 64] = match src.try_into() {
-            Ok(part) => part,
-            Err(_) => unreachable!(),
-        };
-        dst.extend_from_slice(&part);
+        // Borrow directly across Vec growth. A by-value array here stages the
+        // payload on the stack before the capacity check.
+        dst.extend_from_slice(&src[..64]);
     } else if src.len() <= 128 {
         let mut chunks = src.chunks_exact(16);
         for chunk in &mut chunks {
-            let part: [u8; 16] = match chunk.try_into() {
-                Ok(part) => part,
-                Err(_) => unreachable!(),
-            };
-            dst.extend_from_slice(&part);
+            dst.extend_from_slice(&chunk[..16]);
         }
         for &byte in chunks.remainder() {
             dst.push(byte);

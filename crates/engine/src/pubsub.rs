@@ -91,6 +91,12 @@ impl PubSub {
         });
     }
     pub fn publish(&self, channel: &[u8], message: &[u8]) -> i64 {
+        self.deliver(channel, message, b"message")
+    }
+    pub fn publish_shard(&self, channel: &[u8], message: &[u8]) -> i64 {
+        self.deliver(channel, message, b"smessage")
+    }
+    fn deliver(&self, channel: &[u8], message: &[u8], kind: &[u8]) -> i64 {
         let mut deliveries = vec![];
         let mut count = 0i64;
         {
@@ -100,7 +106,7 @@ impl PubSub {
                     deliveries.push((
                         sink.clone(),
                         Reply::Push(vec![
-                            Reply::Bulk(b"message".to_vec()),
+                            Reply::Bulk(kind.to_vec()),
                             Reply::Bulk(channel.to_vec()),
                             Reply::Bulk(message.to_vec()),
                         ]),

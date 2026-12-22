@@ -148,8 +148,25 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
             }
             return Ok(R::Int(0));
         }
+        "DELEX" => {
+            let pass = match &a[1..] {
+                [] => true,
+                [mode, expected]
+                    if mode.eq_ignore_ascii_case(b"IFEQ") || mode.eq_ignore_ascii_case(b"IFNE") =>
+                {
+                    compare(old.as_ref(), expected, mode.eq_ignore_ascii_case(b"IFEQ"))?
+                }
+                _ => return Err(syntax()),
+            };
+            if exists && pass {
+                s.put(k, None);
+                return Ok(R::Int(1));
+            }
+            return Ok(R::Int(0));
+        }
         "SET" | "GETSET" | "SETNX" | "PSETEX" | "SETEX" => {
             let mut cond = if name == "SETNX" { Some(false) } else { None };
+            let mut condition = None;
             let mut get = name == "GETSET";
             let mut keep = false;
             let mut expire = None;
@@ -176,8 +193,15 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
             while let Some(arg) = tail.next() {
                 let mode = arg.to_ascii_uppercase();
                 match mode.as_slice() {
-                    b"NX" if cond != Some(true) => cond = Some(false),
-                    b"XX" if cond != Some(false) => cond = Some(true),
+                    b"NX" if condition.is_none() && cond != Some(true) => cond = Some(false),
+                    b"XX" if condition.is_none() && cond != Some(false) => cond = Some(true),
+                    b"IFEQ" | b"IFNE"
+                        if s.compat_version().supports_8_12()
+                            && cond.is_none()
+                            && condition.is_none() =>
+                    {
+                        condition = Some((tail.next().ok_or_else(syntax)?, mode == b"IFEQ"));
+                    }
                     b"GET" => get = true,
                     b"KEEPTTL" if expire.is_none() => keep = true,
                     b"EX" | b"PX" | b"EXAT" | b"PXAT" if expire.is_none() && !keep => {
@@ -197,6 +221,10 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
                     _ => return Err(syntax()),
                 }
             }
+            let pass = match condition {
+                Some((expected, eq)) => compare(old.as_ref(), expected, eq)?,
+                None => true,
+            };
             let previous = if get {
                 match old {
                     None => R::Null,
@@ -209,7 +237,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
             } else {
                 R::Null
             };
-            if cond.is_some_and(|x| x != exists) {
+            if !pass || cond.is_some_and(|x| x != exists) {
                 return Ok(if name == "SETNX" { R::Int(0) } else { previous });
             }
             let v = Entry::with_deadline(
@@ -230,7 +258,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
     if name == "INCRBYFLOAT" {
         let delta = float(&a[1])?;
         if !delta.is_finite() {
-            return Err(R::err("ERR value is not a finite float"));
+            return Err(R::err("ERR increment would produce NaN or Infinity"));
         }
         let b = value_string(old.clone())?;
         let n = if exists {
@@ -475,6 +503,14 @@ fn bitfield(ro: bool, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R, R>
                 if matches!(op.as_slice(), b"SET" | b"INCRBY") && ro {
                     return Err(R::err("ERR BITFIELD_RO only supports the GET subcommand"));
                 }
+                // Even OVERFLOW FAIL grows the target to cover the write.
+                if op != b"GET" {
+                    let end = (off + bits).div_ceil(8);
+                    if end > b.len() {
+                        b.resize(end, 0);
+                        dirty = true;
+                    }
+                }
                 let maxval: i128 = if bits == 64 {
                     i64::MAX as i128
                 } else if signed {
@@ -482,7 +518,7 @@ fn bitfield(ro: bool, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R, R>
                 } else {
                     (1i128 << bits) - 1
                 };
-                let minval: i128 = if signed && !(bits == 64 && false) {
+                let minval: i128 = if signed {
                     if bits == 64 {
                         i64::MIN as i128
                     } else {
@@ -510,8 +546,6 @@ fn bitfield(ro: bool, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R, R>
                     }
                 };
                 let setval = |buf: &mut Vec<u8>, v: i128| {
-                    let end = (off + bits).div_ceil(8);
-                    buf.resize(buf.len().max(end), 0);
                     for j in 0..bits {
                         let pos = off + j;
                         let bit = ((v >> (bits - 1 - j)) & 1) != 0;
@@ -645,4 +679,13 @@ fn bitpos_scan(b: &[u8], first: i64, last: i64, bit: u8) -> Option<i64> {
         (last & 7) as u8,
         bit,
     )
+}
+
+fn compare(old: Option<&Entry>, expected: &[u8], eq: bool) -> Result<bool, R> {
+    let matches = match old.map(|e| &e.data) {
+        None => false,
+        Some(Data::String(v)) => v.as_slice() == expected,
+        _ => return Err(R::err(WRONG)),
+    };
+    Ok(matches == eq)
 }

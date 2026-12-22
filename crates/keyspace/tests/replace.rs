@@ -83,3 +83,62 @@ fn replace_invalidates_watch_and_new_keys_are_stored() {
     store.replace(id.clone(), Some(string_entry(b"value", None)));
     assert!(watch.dirty(0));
 }
+
+#[test]
+fn borrowed_set_rechecks_metadata_after_general_replacement() {
+    let mut store = Store::default();
+    let id = (3, b"binary\0key".to_vec());
+    store.replace_string_fast(id.0, &id.1, b"plain");
+    for n in [0, 1, 63, 64, 65, 1024] {
+        let mut entry = string_entry(b"old", Some(100));
+        entry.attrs.push(b"metadata".to_vec());
+        entry.field_ttls.insert(b"field".to_vec(), 90);
+        store.replace(id.clone(), Some(entry));
+        let saved = store.image();
+        let before = store.changes();
+        let payload = vec![0xff; n];
+        store.replace_string_fast(id.0, &id.1, &payload);
+        assert_eq!(store.changes(), before + 1);
+        assert!(!store.needs_sweep());
+        store.sweep(101);
+        let current = store.raw_get(&id).unwrap();
+        assert_eq!(current.bytes(), payload);
+        assert!(current.attrs.is_empty() && current.field_ttls.is_empty());
+        assert_eq!(current.deadline, None);
+        let old = saved.iter().next().unwrap().1;
+        assert_eq!(old.bytes(), b"old");
+        assert_eq!(old.deadline, Some(100));
+        let watch = store.watch(id.clone(), 101);
+        store.replace_string_fast(id.0, &id.1, b"next");
+        assert!(watch.dirty(101));
+        store.replace_string_fast(id.0, &id.1, b"last");
+        assert_eq!(store.raw_get(&id).unwrap().bytes(), b"last");
+    }
+}
+
+#[test]
+fn borrowed_and_shared_strings_follow_size_transitions() {
+    use rr_keyspace::EntryLookup;
+    let mut store = Store::default();
+    let id = (0, b"changing-size".to_vec());
+    let hash = rr_kernel::key_hash(id.0, &id.1);
+    let large = vec![42; rr_kernel::SHARED_REPLY_MIN];
+    for fast in [false, true] {
+        store.replace_string_fast(id.0, &id.1, b"small");
+        store.replace(id.clone(), Some(string_entry(&large, None)));
+        let Some(EntryLookup::Shared(value)) = store.lookup_handle_hashed(id.0, &id.1, hash) else {
+            panic!("large reply must share its allocation");
+        };
+        let held = value.clone();
+        if fast {
+            store.replace_string_fast(id.0, &id.1, b"new");
+        } else {
+            store.replace(id.clone(), Some(string_entry(b"new", None)));
+        }
+        assert_eq!(held.bytes(), large);
+        assert!(matches!(
+            store.lookup_handle_hashed(id.0, &id.1, hash),
+            Some(EntryLookup::Inline(entry)) if entry.bytes() == b"new"
+        ));
+    }
+}

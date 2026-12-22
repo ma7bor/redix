@@ -47,6 +47,23 @@ impl Dataset for Overlay<'_> {
         }
         visible.then_some(entry)
     }
+    fn get_db(&mut self, db: u8, k: &[u8]) -> Option<Entry> {
+        let mut e = self.view_db(db, k)?.clone();
+        if !e.field_ttls.is_empty()
+            && self.clock_trusted
+            && let rr_keyspace::Data::Set(m) = &mut e.data
+        {
+            e.field_ttls.retain(|x, d| {
+                if *d < self.now {
+                    m.remove(x);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        Some(e)
+    }
     fn put_db(&mut self, db: u8, k: &[u8], v: Option<Entry>) {
         self.writes += 1;
         let id = (db, k.to_vec());
@@ -118,6 +135,9 @@ impl Dataset for Overlay<'_> {
     fn set_db(&mut self, db: u8) {
         self.db = db;
     }
+    fn spublish(&mut self, channel: &[u8], message: &[u8]) -> i64 {
+        self.engine.shard_pubsub().publish_shard(channel, message)
+    }
     fn publish(&mut self, channel: &[u8], message: &[u8]) -> i64 {
         self.engine.publish_local(channel, message)
     }
@@ -172,17 +192,35 @@ fn xadd_auto_id(op: &Op) -> bool {
 }
 fn clock_dependent(op: &Op) -> bool {
     match op.name.as_str() {
-        "TIME" | "SETEX" | "PSETEX" | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "TTL"
-        | "PTTL" | "EXPIRETIME" | "PEXPIRETIME" | "RESTORE" | "HEXPIRE" | "HPEXPIRE"
-        | "HEXPIREAT" | "HPEXPIREAT" | "HTTL" | "HPTTL" | "HEXPIRETIME" | "HPEXPIRETIME"
-        | "HPERSIST" | "HSETEX" | "HGETEX" | "HGETDEL" | "XACKDEL" | "XDELEX" | "XNACK"
-        | "XCFGSET" => true,
-        "SET" => op.args.iter().skip(2).any(|x| {
-            matches!(
-                x.to_ascii_uppercase().as_slice(),
-                b"EX" | b"PX" | b"EXAT" | b"PXAT"
-            )
-        }),
+        "STTL" | "SPTTL" | "SEXPIRETIME" | "SPEXPIRETIME" | "SADDEX" | "SPERSIST" | "SEXPIRE"
+        | "SPEXPIRE" | "SEXPIREAT" | "SPEXPIREAT" | "TIME" | "SETEX" | "PSETEX" | "EXPIRE"
+        | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "TTL" | "PTTL" | "EXPIRETIME" | "PEXPIRETIME"
+        | "RESTORE" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" | "HTTL" | "HPTTL"
+        | "HEXPIRETIME" | "HPEXPIRETIME" | "HPERSIST" | "HSETEX" | "HGETEX" | "HGETDEL"
+        | "XACKDEL" | "XDELEX" | "XNACK" | "XCFGSET" => true,
+        "MSETEX" => op
+            .args
+            .first()
+            .and_then(|n| rr_kernel::integer(n))
+            .is_some_and(|n| {
+                let skip = (n as usize).saturating_mul(2).saturating_add(1);
+                op.args.iter().skip(skip).any(|x| {
+                    matches!(
+                        x.to_ascii_uppercase().as_slice(),
+                        b"EX" | b"PX" | b"EXAT" | b"PXAT"
+                    )
+                })
+            }),
+        "SET" | "INCREX" => op
+            .args
+            .iter()
+            .skip(if op.name == "SET" { 2 } else { 1 })
+            .any(|x| {
+                matches!(
+                    x.to_ascii_uppercase().as_slice(),
+                    b"EX" | b"PX" | b"EXAT" | b"PXAT"
+                )
+            }),
         "GETEX" => op.args.len() > 1,
         "XADD" => xadd_auto_id(op),
         _ => false,

@@ -235,30 +235,30 @@ pub fn parse_fast_get_set<'a>(buf: &'a [u8], start: usize) -> Option<FastFrame<'
     if b[12] != b'\n' {
         return None;
     }
-    match (b[1], command) {
-        (b'2', c) if c == u32::from_le_bytes(*b"GET\r") => {
-            let (key, p) = fast_bulk(b, 13)?;
-            if key.len() > MAX_BULK - 3 {
-                return None;
-            }
-            Some(FastFrame::Get {
-                key,
-                next: start + p,
-            })
+    let get = match (b[1], command) {
+        (b'2', c) if c == u32::from_le_bytes(*b"GET\r") => true,
+        (b'3', c) if c == u32::from_le_bytes(*b"SET\r") => false,
+        _ => return None,
+    };
+    let (key, p) = fast_bulk(b, 13)?;
+    if get {
+        if key.len() > MAX_BULK - 3 {
+            return None;
         }
-        (b'3', c) if c == u32::from_le_bytes(*b"SET\r") => {
-            let (key, p) = fast_bulk(b, 13)?;
-            let (value, p) = fast_bulk(b, p)?;
-            if key.len() + value.len() > MAX_BULK - 3 {
-                return None;
-            }
-            Some(FastFrame::Set {
-                key,
-                value,
-                next: start + p,
-            })
+        Some(FastFrame::Get {
+            key,
+            next: start + p,
+        })
+    } else {
+        let (value, p) = fast_bulk(b, p)?;
+        if key.len() + value.len() > MAX_BULK - 3 {
+            return None;
         }
-        _ => None,
+        Some(FastFrame::Set {
+            key,
+            value,
+            next: start + p,
+        })
     }
 }
 /// Try to parse the common complete `*1..3` bulk-array form with CRLF
@@ -407,6 +407,7 @@ fn write_u64(w: &mut impl Write, n: u64) -> io::Result<()> {
 }
 #[inline(never)]
 fn fill_bulk_header_large(len: usize, hdr: &mut [u8; 24]) -> usize {
+    hdr[0] = b'$';
     let mut dbuf = [0u8; 20];
     let ds = digits(len as u64, &mut dbuf);
     let dlen = ds.len();
@@ -450,8 +451,13 @@ pub fn write_bulk_header(out: &mut Vec<u8>, len: usize) {
 }
 #[inline(always)]
 pub fn write_bulk(out: &mut Vec<u8>, bytes: &[u8]) {
-    push_bulk_header(out, bytes.len());
-    rr_kernel::extend_bytes(out, bytes);
+    if bytes.len() == 64 {
+        out.extend_from_slice(b"$64\r\n");
+        out.extend_from_slice(&bytes[..64]);
+    } else {
+        push_bulk_header(out, bytes.len());
+        rr_kernel::extend_bytes(out, bytes);
+    }
     out.extend_from_slice(b"\r\n");
 }
 

@@ -214,8 +214,11 @@ impl Cluster {
                 }
             } else if hdr.msg_type == TYPE_PUBLISH || hdr.msg_type == TYPE_PUBLISHSHARD {
                 if let Some((ch, msg)) = parse_publish(frame) {
-                    let pubsub = self.engine.pubsub().clone();
-                    pubsub.publish(&ch, &msg);
+                    if hdr.msg_type == TYPE_PUBLISHSHARD {
+                        self.engine.shard_pubsub().publish_shard(&ch, &msg);
+                    } else {
+                        self.engine.pubsub().publish(&ch, &msg);
+                    }
                 }
             } else if hdr.msg_type == TYPE_UPDATE {
                 if let Some((epoch, target, bitmap)) = parse_update(frame)

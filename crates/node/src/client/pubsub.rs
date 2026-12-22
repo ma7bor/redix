@@ -3,7 +3,7 @@ use super::*;
 impl Client {
     pub(super) fn sync_acl_subs(&self) {
         let mut st = self.acl_state.lock().unwrap();
-        st.channels = self.channels.clone();
+        st.channels = self.channels.union(&self.shard_channels).cloned().collect();
         st.patterns = self.patterns.clone();
         if st.channels.is_empty() && st.patterns.is_empty() {
             st.provenance.clear();
@@ -12,12 +12,15 @@ impl Client {
     fn note_acl_sub(&self) {
         let mut st = self.acl_state.lock().unwrap();
         st.provenance.insert(self.user.clone());
-        st.channels = self.channels.clone();
+        st.channels = self.channels.union(&self.shard_channels).cloned().collect();
         st.patterns = self.patterns.clone();
     }
     pub(super) fn clear_subs(&mut self) {
         self.admin.unregister_client(self.id);
         let pubsub = self.admin.engine.pubsub();
+        for c in std::mem::take(&mut self.shard_channels) {
+            self.admin.engine.shard_pubsub().unsubscribe(self.id, &c);
+        }
         for c in std::mem::take(&mut self.channels) {
             pubsub.unsubscribe(self.id, &c);
         }
@@ -34,9 +37,15 @@ impl Client {
         Reply::Push(vec![Reply::bulk(kind), name, Reply::Int(count)])
     }
     pub(super) fn pubsub_command(&mut self, name: &str, args: &Args) -> Option<Reply> {
-        let pubsub = self.admin.engine.pubsub().clone();
+        let shard = matches!(name, "SSUBSCRIBE" | "SUNSUBSCRIBE");
+        let pubsub = if shard {
+            self.admin.engine.shard_pubsub()
+        } else {
+            self.admin.engine.pubsub()
+        }
+        .clone();
         match name {
-            "SUBSCRIBE" | "PSUBSCRIBE" => {
+            "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" => {
                 if args.len() < 2 {
                     return Some(Reply::Error(format!(
                         "ERR wrong number of arguments for '{}' command",
@@ -54,14 +63,22 @@ impl Client {
                         self.patterns.insert(item.clone());
                     } else {
                         pubsub.subscribe(self.id, &sink, item);
-                        self.channels.insert(item.clone());
+                        if shard {
+                            self.shard_channels.insert(item.clone());
+                        } else {
+                            self.channels.insert(item.clone());
+                        }
                     }
-                    let count = self.total_subs();
+                    let count = if shard {
+                        self.shard_channels.len() as i64
+                    } else {
+                        self.total_subs()
+                    };
                     replies.push(Self::confirmation(
                         if is_pattern {
                             "psubscribe"
                         } else {
-                            "subscribe"
+                            if shard { "ssubscribe" } else { "subscribe" }
                         },
                         Reply::Bulk(item.clone()),
                         count,
@@ -70,23 +87,34 @@ impl Client {
                 self.note_acl_sub();
                 Some(Reply::Multi(replies))
             }
-            "UNSUBSCRIBE" | "PUNSUBSCRIBE" => {
+            "UNSUBSCRIBE" | "PUNSUBSCRIBE" | "SUNSUBSCRIBE" => {
                 let is_pattern = name == "PUNSUBSCRIBE";
                 let requested: Vec<Vec<u8>> = if args.len() > 1 {
                     args[1..].to_vec()
                 } else if is_pattern {
                     self.patterns.iter().cloned().collect()
                 } else {
-                    self.channels.iter().cloned().collect()
+                    if shard {
+                        &self.shard_channels
+                    } else {
+                        &self.channels
+                    }
+                    .iter()
+                    .cloned()
+                    .collect()
                 };
                 let mut replies = vec![];
                 if requested.is_empty() {
-                    let count = self.total_subs();
+                    let count = if shard {
+                        self.shard_channels.len() as i64
+                    } else {
+                        self.total_subs()
+                    };
                     replies.push(Self::confirmation(
                         if is_pattern {
                             "punsubscribe"
                         } else {
-                            "unsubscribe"
+                            if shard { "sunsubscribe" } else { "unsubscribe" }
                         },
                         Reply::Null,
                         count,
@@ -98,14 +126,22 @@ impl Client {
                             self.patterns.remove(&item);
                         } else {
                             pubsub.unsubscribe(self.id, &item);
-                            self.channels.remove(&item);
+                            if shard {
+                                self.shard_channels.remove(&item);
+                            } else {
+                                self.channels.remove(&item);
+                            }
                         }
-                        let count = self.total_subs();
+                        let count = if shard {
+                            self.shard_channels.len() as i64
+                        } else {
+                            self.total_subs()
+                        };
                         replies.push(Self::confirmation(
                             if is_pattern {
                                 "punsubscribe"
                             } else {
-                                "unsubscribe"
+                                if shard { "sunsubscribe" } else { "unsubscribe" }
                             },
                             Reply::Bulk(item),
                             count,
@@ -150,7 +186,9 @@ impl Client {
                     b"SHARDCHANNELS" => {
                         let pattern = args.get(2).map(Vec::as_slice);
                         Some(Reply::Array(
-                            pubsub
+                            self.admin
+                                .engine
+                                .shard_pubsub()
                                 .channels(pattern)
                                 .into_iter()
                                 .map(Reply::Bulk)
@@ -160,7 +198,9 @@ impl Client {
                     b"SHARDNUMSUB" => {
                         let chans: Vec<Vec<u8>> = args[2..].to_vec();
                         Some(Reply::Array(
-                            pubsub
+                            self.admin
+                                .engine
+                                .shard_pubsub()
                                 .numsub(&chans)
                                 .into_iter()
                                 .flat_map(|(c, n)| [Reply::Bulk(c), Reply::Int(n as i64)])

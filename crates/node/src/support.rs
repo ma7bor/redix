@@ -9,6 +9,8 @@ pub(crate) fn is_blocking(name: &str) -> bool {
             | "BLPOP"
             | "BRPOP"
             | "BLMOVE"
+            | "BLMOVEM"
+            | "BZMOVE"
             | "BRPOPLPUSH"
             | "BLMPOP"
             | "BZPOPMIN"

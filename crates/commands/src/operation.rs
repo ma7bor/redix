@@ -19,6 +19,9 @@ pub trait Dataset {
     fn remove_db_key(&mut self, db: u8, k: Bytes);
     fn db(&self) -> u8;
     fn set_db(&mut self, db: u8);
+    fn spublish(&mut self, _channel: &[u8], _message: &[u8]) -> i64 {
+        0
+    }
     fn publish(&mut self, _channel: &[u8], _message: &[u8]) -> i64 {
         0
     }
@@ -269,7 +272,7 @@ impl Op {
             "SELECT" => n == 1,
             "SWAPDB" => n == 2,
             "TIME" | "DBSIZE" | "UNWATCH" | "RANDOMKEY" => n == 0,
-            "PUBLISH" => n == 2,
+            "PUBLISH" | "SPUBLISH" => n == 2,
             "FLUSHDB" | "FLUSHALL" => n <= 1,
             "GET" | "GETDEL" | "INCR" | "DECR" | "STRLEN" | "TYPE" | "TTL" | "PTTL" | "PERSIST"
             | "EXPIRETIME" | "PEXPIRETIME" | "LLEN" | "HLEN" | "HGETALL" | "HKEYS" | "HVALS"
@@ -299,6 +302,21 @@ impl Op {
             "BITOP" => n >= 3,
             "BITFIELD" | "BITFIELD_RO" => n >= 1,
             "GETEX" => (1..=3).contains(&n),
+            "SADDEX" | "SPERSIST" | "STTL" | "SPTTL" | "SEXPIRETIME" | "SPEXPIRETIME" => n >= 4,
+            "SEXPIRE" | "SPEXPIRE" | "SEXPIREAT" | "SPEXPIREAT" => n >= 5,
+            "ARCOUNT" | "ARLEN" | "ARNEXT" => n == 1,
+            "ARINFO" => n >= 1,
+            "ARGET" | "ARSEEK" => n == 2,
+            "ARINSERT" | "ARDEL" | "ARMGET" | "ARLASTITEMS" => n >= 2,
+            "ARGETRANGE" => n == 3,
+            "ARSET" | "ARMSET" | "ARRING" | "ARSCAN" | "ARDELRANGE" => n >= 3,
+            "AROP" => n >= 4,
+            "ARGREP" => n >= 5,
+            "LMOVEM" | "BZMOVE" => n >= 4,
+            "BLMOVEM" | "ZMOVEMEMBER" => n >= 5,
+            "ZMOVE" => n >= 3,
+            "DELEX" | "INCREX" => n >= 1,
+            "MSETEX" | "BITRANGEINTARRAY" => n >= 3,
             "SET" => n >= 2,
             "MSET" | "MSETNX" => n >= 2 && n.is_multiple_of(2),
             "HSET" | "HMSET" => n >= 3 && n % 2 == 1,
@@ -308,13 +326,15 @@ impl Op {
             | "ZREM" | "ZMSCORE" | "SMISMEMBER" | "HSCAN" | "ZSCAN" | "SSCAN" => n >= 2,
             "SDIFF" | "SINTER" | "SUNION" => n >= 1,
             "SDIFFSTORE" | "SINTERSTORE" | "SUNIONSTORE" => n >= 2,
-            "SINTERCARD" | "ZUNION" | "ZINTER" | "ZDIFF" | "ZINTERCARD" => n >= 2,
+            "SINTERCARD" | "SUNIONCARD" | "SDIFFCARD" | "ZUNION" | "ZINTER" | "ZDIFF"
+            | "ZINTERCARD" => n >= 2,
             "ZUNIONSTORE" | "ZINTERSTORE" | "ZDIFFSTORE" => n >= 3,
             "COPY" => n >= 2,
             "MEMORY" => n >= 2,
             "SORT" | "SORT_RO" => n >= 1,
             "GEOADD" => n >= 4,
-            "GEOPOS" | "GEOHASH" | "GEOSEARCH" => n >= 2,
+            "GEOPOS" | "GEOHASH" => n >= 1,
+            "GEOSEARCH" | "GEOSEARCHSTORE" => n >= 2,
             "GEODIST" => (3..=4).contains(&n),
             "GEORADIUS" => n >= 5,
             "GEORADIUSBYMEMBER" | "GEORADIUS_RO" | "GEORADIUSBYMEMBER_RO" => n >= 4,
@@ -335,7 +355,9 @@ impl Op {
             "ZRANGESTORE" => n >= 4,
             "ZRANK" | "ZREVRANK" => (2..=3).contains(&n),
             "BZPOPMIN" | "BZPOPMAX" => n >= 2,
-            "BZMPOP" => n >= 3,
+            "BZMPOP" => n >= 4,
+            "ZMPOP" => n >= 3,
+            "LCS" => n >= 2,
             "XADD" => n >= 4,
             "XRANGE" | "XREVRANGE" | "XTRIM" => n >= 3,
             "XDEL" => n >= 2,
@@ -360,9 +382,27 @@ impl Op {
     fn execute(&self, s: &mut (impl Dataset + ?Sized), t: i64) -> Result<Reply, Reply> {
         let a = &self.args;
         let name = self.name.as_str();
+        match name {
+            "STTL" | "SPTTL" | "SEXPIRETIME" | "SPEXPIRETIME" => {
+                return super::set_expire::read(name, a, s, t);
+            }
+            "SADDEX" | "SPERSIST" | "SEXPIRE" | "SPEXPIRE" | "SEXPIREAT" | "SPEXPIREAT" => {
+                return super::set_expire::update(name, a, s, t);
+            }
+            "LMOVEM" | "BLMOVEM" => return super::list::move_many(a, name == "BLMOVEM", s),
+            "ZMOVE" | "BZMOVE" | "ZMOVEMEMBER" => return super::zset::move_members(name, a, s),
+            "MSETEX" => return super::string_extensions::msetex(a, s, t),
+            "ARLEN" | "ARCOUNT" | "ARNEXT" | "ARINFO" | "ARGET" | "ARSEEK" | "ARINSERT"
+            | "ARDEL" | "ARMGET" | "ARLASTITEMS" | "ARGETRANGE" | "ARSET" | "ARMSET" | "ARRING"
+            | "ARSCAN" | "ARDELRANGE" | "AROP" | "ARGREP" => return super::array::run(name, a, s),
+            "BITRANGEINTARRAY" => return super::string_extensions::bits(a, s),
+            "INCREX" => return super::string_extensions::increx(a, s, t),
+            _ => {}
+        }
         if matches!(
             name,
             "GEOADD"
+                | "GEOSEARCHSTORE"
                 | "GEOPOS"
                 | "GEOHASH"
                 | "GEODIST"
@@ -373,6 +413,9 @@ impl Op {
                 | "GEORADIUSBYMEMBER_RO"
         ) {
             return super::geo::run(name, a, s);
+        }
+        if name == "LCS" {
+            return super::lcs::run(a, s);
         }
         if matches!(name, "PFADD" | "PFCOUNT" | "PFMERGE") {
             return super::hll::run(name, a, s);
@@ -389,6 +432,7 @@ impl Op {
                 | "BZPOPMIN"
                 | "BZPOPMAX"
                 | "BZMPOP"
+                | "ZMPOP"
         ) {
             return super::blocking::run(name, a, s, t);
         }
@@ -396,6 +440,7 @@ impl Op {
             name,
             "GET"
                 | "SET"
+                | "DELEX"
                 | "GETSET"
                 | "SETNX"
                 | "SETEX"
@@ -504,6 +549,8 @@ impl Op {
                 | "SINTERSTORE"
                 | "SUNIONSTORE"
                 | "SINTERCARD"
+                | "SUNIONCARD"
+                | "SDIFFCARD"
                 | "SSCAN"
         ) {
             return super::set::run(name, a, s, t);
@@ -683,108 +730,10 @@ impl Op {
                 }
                 if name == "MSET" { OK } else { Reply::Int(1) }
             }
+            "SPUBLISH" => Reply::Int(s.spublish(&a[0], &a[1])),
             "PUBLISH" => Reply::Int(s.publish(&a[0], &a[1])),
             "EVAL" | "EVAL_RO" | "EVALSHA" | "EVALSHA_RO" => Reply::err("ERR recursive evaluation"),
             _ => return Err(Reply::err("ERR unhandled command")),
         })
-    }
-    pub fn read_only(&self) -> bool {
-        let builtin = matches!(
-            self.name.as_str(),
-            "GET"
-                | "GETRANGE"
-                | "SUBSTR"
-                | "STRLEN"
-                | "MGET"
-                | "GETBIT"
-                | "BITCOUNT"
-                | "BITPOS"
-                | "BITFIELD_RO"
-                | "ECHO"
-                | "PING"
-                | "PUBLISH"
-                | "DBSIZE"
-                | "TIME"
-                | "SELECT"
-                | "UNWATCH"
-                | "WAIT"
-                | "WAITAOF"
-                | "EXISTS"
-                | "TOUCH"
-                | "TYPE"
-                | "TTL"
-                | "PTTL"
-                | "EXPIRETIME"
-                | "PEXPIRETIME"
-                | "KEYS"
-                | "SCAN"
-                | "RANDOMKEY"
-                | "OBJECT"
-                | "MEMORY"
-                | "DUMP"
-                | "GEOPOS"
-                | "GEOHASH"
-                | "GEODIST"
-                | "GEOSEARCH"
-                | "GEORADIUS_RO"
-                | "GEORADIUSBYMEMBER_RO"
-                | "PFCOUNT"
-                | "LLEN"
-                | "LINDEX"
-                | "LRANGE"
-                | "LPOS"
-                | "HLEN"
-                | "HGETALL"
-                | "HKEYS"
-                | "HVALS"
-                | "HSTRLEN"
-                | "HEXISTS"
-                | "HMGET"
-                | "HGET"
-                | "HRANDFIELD"
-                | "HSCAN"
-                | "HTTL"
-                | "HPTTL"
-                | "HEXPIRETIME"
-                | "HPEXPIRETIME"
-                | "SMEMBERS"
-                | "SCARD"
-                | "SISMEMBER"
-                | "SMISMEMBER"
-                | "SDIFF"
-                | "SINTER"
-                | "SUNION"
-                | "SINTERCARD"
-                | "SSCAN"
-                | "SRANDMEMBER"
-                | "ZCARD"
-                | "ZSCORE"
-                | "ZMSCORE"
-                | "ZRANGE"
-                | "ZREVRANGE"
-                | "ZRANGEBYSCORE"
-                | "ZREVRANGEBYSCORE"
-                | "ZRANGEBYLEX"
-                | "ZREVRANGEBYLEX"
-                | "ZRANK"
-                | "ZREVRANK"
-                | "ZCOUNT"
-                | "ZLEXCOUNT"
-                | "ZUNION"
-                | "ZINTER"
-                | "ZDIFF"
-                | "ZINTERCARD"
-                | "ZRANDMEMBER"
-                | "ZSCAN"
-                | "XLEN"
-                | "XRANGE"
-                | "XREVRANGE"
-                | "XPENDING"
-                | "XINFO"
-                | "EVAL_RO"
-                | "EVALSHA_RO"
-                | "FCALL_RO"
-        );
-        builtin || flags::module_command_is_readonly(&self.name)
     }
 }

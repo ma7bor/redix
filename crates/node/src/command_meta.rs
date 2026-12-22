@@ -84,7 +84,7 @@ fn parse(encoded: &str) -> Option<Reply> {
 fn lookup(table: &str, name: &str) -> Option<Reply> {
     for line in table.lines() {
         let (key, encoded) = line.split_once('\t')?;
-        if key == name {
+        if key.eq_ignore_ascii_case(name) {
             return parse(encoded);
         }
     }
@@ -146,7 +146,7 @@ pub(super) fn docs(compat: RedisCompat, names: &[Vec<u8>]) -> Reply {
                 && let Some(value) = parse(encoded)
             {
                 out.push(Reply::bulk(name));
-                out.push(value);
+                out.push(doc_map(value));
             }
         }
     } else {
@@ -154,9 +154,37 @@ pub(super) fn docs(compat: RedisCompat, names: &[Vec<u8>]) -> Reply {
             let name = String::from_utf8_lossy(raw).to_ascii_lowercase();
             if let Some(value) = lookup(docs, &name) {
                 out.push(Reply::bulk(name));
-                out.push(value);
+                out.push(doc_map(value));
             }
         }
     }
-    Reply::Array(out)
+    Reply::Map(out)
+}
+
+fn doc_map(value: Reply) -> Reply {
+    let Reply::Array(mut fields) = value else {
+        return value;
+    };
+    for pair in fields.chunks_exact_mut(2) {
+        let [Reply::Bulk(key), v] = pair else {
+            continue;
+        };
+        let Reply::Array(parts) = v else { continue };
+        match key.as_slice() {
+            b"arguments" => {
+                for arg in parts {
+                    *arg = doc_map(std::mem::replace(arg, Reply::Null));
+                }
+            }
+            b"subcommands" => {
+                for sub in parts.iter_mut().skip(1).step_by(2) {
+                    *sub = doc_map(std::mem::replace(sub, Reply::Null));
+                }
+                *v = Reply::Map(std::mem::take(parts));
+            }
+            b"flags" | b"doc_flags" => *v = Reply::Set(std::mem::take(parts)),
+            _ => {}
+        }
+    }
+    Reply::Map(fields)
 }

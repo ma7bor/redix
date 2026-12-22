@@ -53,9 +53,6 @@ fn encode_with(lon: f64, lat: f64, lat_min: f64, lat_max: f64) -> Option<u64> {
 }
 fn decode(score: f64) -> Option<(f64, f64)> {
     let bits = score as u64;
-    if bits == 0 {
-        return None;
-    }
     let (lat_i, lon_i) = deinterleave(bits);
     let step = 26;
     let lat_min = LAT_MIN + (lat_i as f64 / (1u64 << step) as f64) * (LAT_MAX - LAT_MIN);
@@ -125,9 +122,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R, R
                 i += 1;
             }
             if nx && xx {
-                return Err(R::err(
-                    "ERR XX and NX options at the same time are not compatible",
-                ));
+                return Err(R::err("ERR syntax error"));
             }
             let rest = &a[i..];
             if rest.is_empty() || !rest.len().is_multiple_of(3) {
@@ -218,6 +213,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R, R
             ))
         }
         "GEOSEARCH"
+        | "GEOSEARCHSTORE"
         | "GEORADIUS"
         | "GEORADIUSBYMEMBER"
         | "GEORADIUS_RO"
@@ -226,8 +222,11 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R, R
     }
 }
 fn geo_search(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R, R> {
+    let storing = name == "GEOSEARCHSTORE";
+    let mut store = storing.then(|| a[0].clone());
+    let a = &a[usize::from(storing)..];
     let key = &a[0];
-    let (m, _, _) = load(s, key)?;
+    let (m, _, exists) = load(s, key)?;
     let mut center: Option<(f64, f64)> = None;
     let mut radius: Option<f64> = None;
     let mut box_size: Option<(f64, f64)> = None;
@@ -237,7 +236,9 @@ fn geo_search(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R
     let mut withcoord = false;
     let mut count: Option<usize> = None;
     let mut sort_desc = false;
-    let mut store: Option<Vec<u8>> = None;
+    let mut explicit_sort = false;
+    let mut any = false;
+    let mut member_center = false;
     let mut storedist = false;
     let geo_radius = name.starts_with("GEORADIUS");
     let from_member = name.ends_with("BYMEMBER") || name.ends_with("BYMEMBER_RO");
@@ -247,7 +248,7 @@ fn geo_search(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R
             if a.len() < 4 {
                 return Err(R::err(SYNTAX));
             }
-            let (_, _, _) = load(s, key)?;
+            member_center = true;
             if let Some(score) = m.get(&a[1]).copied() {
                 center = decode(score);
             }
@@ -272,23 +273,27 @@ fn geo_search(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R
     while i < a.len() {
         let opt = a[i].to_ascii_uppercase();
         match opt.as_slice() {
-            b"FROMMEMBER" if !geo_radius => {
+            b"FROMMEMBER" if !geo_radius && center.is_none() && !member_center => {
+                member_center = true;
                 let member = a.get(i + 1).ok_or_else(|| R::err(SYNTAX))?;
                 center = m.get(member).copied().and_then(decode);
                 i += 2;
             }
-            b"FROMLONLAT" if !geo_radius => {
+            b"FROMLONLAT" if !geo_radius && center.is_none() && !member_center => {
                 let lon = coord(a.get(i + 1).ok_or_else(|| R::err(SYNTAX))?)?;
                 let lat = coord(a.get(i + 2).ok_or_else(|| R::err(SYNTAX))?)?;
+                if encode_with(lon, lat, LAT_MIN, LAT_MAX).is_none() {
+                    return Err(R::err("ERR invalid longitude,latitude pair"));
+                }
                 center = Some((lon, lat));
                 i += 3;
             }
-            b"BYRADIUS" if !geo_radius => {
+            b"BYRADIUS" if !geo_radius && radius.is_none() && box_size.is_none() => {
                 radius = Some(coord(a.get(i + 1).ok_or_else(|| R::err(SYNTAX))?)?);
                 to_meter = unit(a.get(i + 2).ok_or_else(|| R::err(SYNTAX))?)?;
                 i += 3;
             }
-            b"BYBOX" if !geo_radius => {
+            b"BYBOX" if !geo_radius && radius.is_none() && box_size.is_none() => {
                 let w = coord(a.get(i + 1).ok_or_else(|| R::err(SYNTAX))?)?;
                 let h = coord(a.get(i + 2).ok_or_else(|| R::err(SYNTAX))?)?;
                 to_meter = unit(a.get(i + 3).ok_or_else(|| R::err(SYNTAX))?)?;
@@ -308,10 +313,12 @@ fn geo_search(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R
                 i += 1;
             }
             b"ASC" => {
+                explicit_sort = true;
                 sort_desc = false;
                 i += 1;
             }
             b"DESC" => {
+                explicit_sort = true;
                 sort_desc = true;
                 i += 1;
             }
@@ -322,16 +329,21 @@ fn geo_search(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R
                 }
                 count = Some(n as usize);
                 i += 2;
-                if i < a.len() && a[i].eq_ignore_ascii_case(b"ANY") {
-                    i += 1;
-                }
             }
-            b"STORE" if geo_radius && name != "GEORADIUS_RO" => {
+            b"ANY" => {
+                any = true;
+                i += 1;
+            }
+            b"STOREDIST" if storing => {
+                storedist = true;
+                i += 1;
+            }
+            b"STORE" if geo_radius && !name.ends_with("_RO") => {
                 store = Some(a.get(i + 1).ok_or_else(|| R::err(SYNTAX))?.clone());
                 storedist = false;
                 i += 2;
             }
-            b"STOREDIST" if geo_radius && name != "GEORADIUS_RO" => {
+            b"STOREDIST" if geo_radius && !name.ends_with("_RO") => {
                 store = Some(a.get(i + 1).ok_or_else(|| R::err(SYNTAX))?.clone());
                 storedist = true;
                 i += 2;
@@ -339,16 +351,36 @@ fn geo_search(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R
             _ => return Err(R::err(SYNTAX)),
         }
     }
-    let Some(center) = center else {
-        return Ok(R::Array(vec![]));
-    };
+    if any && count.is_none() {
+        return Err(R::err("ERR the ANY argument requires COUNT argument"));
+    }
     if radius.is_none() && box_size.is_none() {
-        return Err(R::err(SYNTAX));
+        return Err(R::err(
+            "ERR exactly one of BYRADIUS and BYBOX can be specified for GEOSEARCH",
+        ));
+    }
+    if radius.is_some_and(|r| r < 0.) || box_size.is_some_and(|(w, h)| w < 0. || h < 0.) {
+        return Err(R::err("ERR radius cannot be negative"));
     }
     if (withcoord || withdist || withhash) && store.is_some() {
         return Err(R::err(SYNTAX));
     }
-    let mut matches: Vec<(Vec<u8>, f64, f64, f64)> = vec![];
+    let Some(center) = center else {
+        if !member_center {
+            return Err(R::err(
+                "ERR exactly one of FROMMEMBER or FROMLONLAT can be specified for GEOSEARCH",
+            ));
+        }
+        if exists {
+            return Err(R::err("ERR could not decode requested zset member"));
+        }
+        if let Some(dest) = store {
+            s.put(&dest, None);
+            return Ok(R::Int(0));
+        }
+        return Ok(R::Array(vec![]));
+    };
+    let mut matches = vec![];
     for (member, score) in &m {
         let Some((lon, lat)) = decode(*score) else {
             continue;
@@ -358,16 +390,37 @@ fn geo_search(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R
             d <= r * to_meter
         } else if let Some((w, h)) = box_size {
             let lat_dist = dist(center.0, center.1, center.0, lat);
-            let lon_dist = dist(center.0, center.1, lon, center.1);
+            let lon_dist = dist(center.0, lat, lon, lat);
             lat_dist <= h * to_meter / 2.0 && lon_dist <= w * to_meter / 2.0
         } else {
             false
         };
         if ok {
-            matches.push((member.clone(), d, lon, lat));
+            matches.push((member.clone(), d, lon, lat, *score));
         }
     }
-    matches.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal));
+    if any || (!explicit_sort && count.is_none()) {
+        // Redis visits the center cell before its neighbors, then scans by score.
+        let range = radius.unwrap_or_else(|| {
+            let (w, h) = box_size.unwrap();
+            w.hypot(h) * 0.5
+        }) * to_meter;
+        let steps = if range > 0. {
+            let polar = i32::from(center.1.abs() > 66.) + i32::from(center.1.abs() > 80.);
+            (((20_037_726.37 / range).log2().ceil() as i32).saturating_sub(1 + polar)).clamp(1, 26)
+        } else {
+            26
+        };
+        let shift = 52 - steps * 2;
+        let cell = encode_with(center.0, center.1, LAT_MIN, LAT_MAX).unwrap_or_default() >> shift;
+        matches.sort_by_key(|x| ((x.4 as u64 >> shift) != cell, x.4 as u64));
+    }
+    if any && let Some(c) = count {
+        matches.truncate(c);
+    }
+    if explicit_sort || (count.is_some() && !any) {
+        matches.sort_by(|x, y| x.1.total_cmp(&y.1));
+    }
     if sort_desc {
         matches.reverse();
     }
@@ -376,7 +429,7 @@ fn geo_search(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R
     }
     if let Some(dest) = store {
         let mut z = BTreeMap::new();
-        for (member, d, lon, lat) in &matches {
+        for (member, d, lon, lat, _) in &matches {
             let score = if storedist {
                 *d / to_meter
             } else {
@@ -392,7 +445,7 @@ fn geo_search(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R
     }
     let factor = to_meter;
     let mut out = vec![];
-    for (member, d, lon, lat) in matches {
+    for (member, d, lon, lat, _) in matches {
         if withcoord || withdist || withhash {
             let mut item = vec![R::Bulk(member.clone())];
             if withdist {

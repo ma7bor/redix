@@ -40,7 +40,7 @@ impl Engine {
                 script_cmd: String::new(),
                 engine: self,
                 repl_woff: self.feed.offset(),
-                aof_woff: self.journal.as_ref().map_or(0, |j| j.written()),
+                aof_woff: self.journal.get().map_or(0, |j| j.written()),
                 user: user.to_string(),
                 acl_prechecked: false,
             };
@@ -53,14 +53,13 @@ impl Engine {
         if let Err(e) = self.commit_gate() {
             return e;
         }
-        let frame: Option<Arc<[u8]>> = if self.feed.active() || (self.aof && self.journal.is_some())
-        {
+        let frame: Option<Arc<[u8]>> = if self.feed.active() || self.aof_enabled() {
             Some(Arc::from(rr_persistence::aof::encode(&changes)))
         } else {
             None
         };
-        let submission = if let Some(j) = &self.journal {
-            let submitted = if self.aof {
+        let submission = if let Some(j) = self.journal.get() {
+            let submitted = if self.aof_enabled() {
                 j.submit_raw(frame.clone().expect("AOF frame"))
             } else {
                 j.submit(&changes)

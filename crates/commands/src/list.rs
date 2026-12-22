@@ -365,3 +365,54 @@ fn read(name: &str, a: &Args, s: &(impl Dataset + ?Sized)) -> Result<R, R> {
         _ => Err(R::err(SYNTAX)),
     }
 }
+
+pub(super) fn move_many(a: &Args, blocking: bool, s: &mut (impl Dataset + ?Sized)) -> Result<R, R> {
+    let left = parse_side(&a[2])?;
+    let dest_left = parse_side(&a[3])?;
+    if blocking {
+        super::blocking::parse_timeout(&a[4])?;
+    }
+    let (n, exact, bulk) = match &a[4 + usize::from(blocking)..] {
+        [] => (1, false, false),
+        [mode, n, order]
+            if (mode.eq_ignore_ascii_case(b"COUNT") || mode.eq_ignore_ascii_case(b"EXACTLY"))
+                && (order.eq_ignore_ascii_case(b"OBO") || order.eq_ignore_ascii_case(b"BULK")) =>
+        {
+            let n = rr_kernel::integer(n)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| R::err("ERR count should be greater than 0"))?;
+            (
+                n as usize,
+                mode.eq_ignore_ascii_case(b"EXACTLY"),
+                order.eq_ignore_ascii_case(b"BULK"),
+            )
+        }
+        _ => return Err(R::err(SYNTAX)),
+    };
+    let (mut src, ttl, _) = load(s, &a[0])?;
+    if src.is_empty() || exact && src.len() < n {
+        return Ok(R::Abort);
+    }
+    let n = n.min(src.len());
+    let start = if left { 0 } else { src.len() - n };
+    let mut block: Vec<_> = src.drain(start..start + n).collect();
+    if !bulk && left == dest_left {
+        block.reverse();
+    }
+    let (mut dest, deadline) = if a[0] == a[1] {
+        (src, ttl)
+    } else {
+        let (dest, d, _) = load(s, &a[1])?;
+        save(s, &a[0], src, ttl);
+        (dest, d)
+    };
+    if dest_left {
+        for item in block.iter().rev() {
+            dest.push_front(item.clone());
+        }
+    } else {
+        dest.extend(block.iter().cloned());
+    }
+    save(s, &a[1], dest, deadline);
+    Ok(R::Array(block.into_iter().map(R::Bulk).collect()))
+}

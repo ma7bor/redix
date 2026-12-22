@@ -528,3 +528,150 @@ fn acl_revocation_and_deletion_disconnect_affected_clients() {
     assert!(doomed.closed());
     s.kill();
 }
+
+#[test]
+fn live_aof_cut_recovers_overlapping_writes_and_deleted_stream_entries() {
+    let dir = temp_name("aof-cut");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.to_str().unwrap();
+    let mut s = Server::start(&["--dir", path]);
+    let ok = Resp::Simple("OK".into());
+    assert_eq!(s.conn.cmd(&["SET", "before", "v"]), ok);
+    assert_eq!(
+        s.conn.cmd(&["XADD", "events", "10-0", "f", "v"]).bulk(),
+        "10-0"
+    );
+    assert_eq!(s.conn.cmd(&["XGROUP", "CREATE", "events", "g", "0"]), ok);
+    assert!(matches!(
+        s.conn
+            .cmd(&["XREADGROUP", "GROUP", "g", "c", "STREAMS", "events", ">"]),
+        Resp::Array(_)
+    ));
+    assert_eq!(s.conn.cmd(&["XDEL", "events", "10-0"]), Resp::Int(1));
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    std::thread::scope(|scope| {
+        for client in 0..2 {
+            let mut writer = Conn::connect(&s.addr);
+            let barrier = barrier.clone();
+            scope.spawn(move || {
+                barrier.wait();
+                for n in 0..32 {
+                    let key = format!("writer:{client}:{n}");
+                    assert_eq!(writer.cmd(&["SET", &key, &key]).text(), "OK");
+                }
+            });
+        }
+        barrier.wait();
+        assert_eq!(
+            s.conn.cmd(&[
+                "CONFIG",
+                "SET",
+                "appendonly",
+                "yes",
+                "appendfsync",
+                "always"
+            ]),
+            ok
+        );
+    });
+    assert_eq!(s.conn.cmd(&["SET", "after", "v"]), ok);
+    assert_eq!(
+        s.conn.cmd(&["WAITAOF", "1", "0", "3000"]),
+        Resp::Array(vec![Resp::Int(1), Resp::Int(0)])
+    );
+    s.kill();
+    let mut s = Server::start(&[
+        "--dir",
+        path,
+        "--appendonly",
+        "yes",
+        "--appendfsync",
+        "always",
+    ]);
+    for key in ["before", "after"] {
+        assert_eq!(s.conn.cmd(&["GET", key]).bulk(), "v");
+    }
+    for client in 0..2 {
+        for n in 0..32 {
+            let key = format!("writer:{client}:{n}");
+            assert_eq!(s.conn.cmd(&["GET", &key]).bulk(), key);
+        }
+    }
+    assert!(matches!(
+        s.conn.cmd(&["XADD", "events", "9-0", "f", "v"]),
+        Resp::Error(_)
+    ));
+    assert_eq!(s.conn.cmd(&["XACK", "events", "g", "10-0"]), Resp::Int(1));
+    s.kill();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rejected_config_is_atomic_and_does_not_replace_aof() {
+    let dir = temp_name("aof-collision");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("appendonly.aof");
+    fs::write(&file, b"unloaded").unwrap();
+    let mut s = Server::start(&["--dir", dir.to_str().unwrap()]);
+    for (key, value) in [
+        ("maxmemory", "oops"),
+        ("bad-name", "1"),
+        ("appendonly", "yes"),
+    ] {
+        assert!(matches!(
+            s.conn.cmd(&[
+                "CONFIG",
+                "SET",
+                "maxmemory-policy",
+                "allkeys-lru",
+                key,
+                value
+            ]),
+            Resp::Error(_)
+        ));
+        assert_eq!(
+            s.conn.cmd(&["CONFIG", "GET", "maxmemory-policy"]),
+            Resp::Array(vec![
+                Resp::Bulk(b"maxmemory-policy".to_vec()),
+                Resp::Bulk(b"noeviction".to_vec())
+            ])
+        );
+    }
+    assert!(
+        s.conn
+            .cmd(&["INFO", "persistence"])
+            .bulk()
+            .contains("aof_enabled:0\r\n")
+    );
+    assert_eq!(fs::read(file).unwrap(), b"unloaded");
+    s.kill();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sharded_channels_are_separate_from_ordinary_pubsub() {
+    let mut s = Server::start(&[]);
+    let mut sub = Conn::connect(&s.addr);
+    let push = |kind: &str, tail: Resp| {
+        Resp::Array(vec![
+            Resp::Bulk(kind.as_bytes().to_vec()),
+            Resp::Bulk(b"ch".to_vec()),
+            tail,
+        ])
+    };
+    assert_eq!(
+        sub.cmd(&["SSUBSCRIBE", "ch"]),
+        push("ssubscribe", Resp::Int(1))
+    );
+    assert_eq!(s.conn.cmd(&["PUBLISH", "ch", "data"]), Resp::Int(0));
+    assert_eq!(s.conn.cmd(&["SPUBLISH", "ch", "data"]), Resp::Int(1));
+    assert_eq!(
+        read_resp(&mut sub.stream),
+        push("smessage", Resp::Bulk(b"data".to_vec()))
+    );
+    assert_eq!(
+        sub.cmd(&["SUNSUBSCRIBE"]),
+        push("sunsubscribe", Resp::Int(0))
+    );
+    assert_eq!(s.conn.cmd(&["SPUBLISH", "ch", "data"]), Resp::Int(0));
+}
