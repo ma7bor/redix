@@ -1,6 +1,8 @@
 use rr_kernel::{Args, Reply, SocketIo, socket_io};
 use rr_resp::{Protocol, SmallFrame, write};
+mod accept;
 mod tls;
+use accept::{Conn, LiveGuard, accepted, mark_accept_thread, spawn};
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
@@ -8,7 +10,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
-    thread,
 };
 pub use tls::{listen_tls, listen_tls_with_limit, server_config};
 
@@ -16,7 +17,7 @@ pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
 
 struct OutboundInner {
     /// Control handle: shutdown and connection takeover.
-    stream: TcpStream,
+    stream: Conn<false>,
     io: SocketIo,
     push_lock: Mutex<()>,
     push_used: AtomicBool,
@@ -590,7 +591,7 @@ impl Input {
     }
 }
 
-fn serve(socket: TcpStream, mut client: impl Client) -> io::Result<()> {
+fn serve(socket: Conn<false>, mut client: impl Client) -> io::Result<()> {
     socket.set_nodelay(true)?;
     let outbound = Outbound(Arc::new(OutboundInner {
         io: socket_io(&socket)?,
@@ -661,11 +662,33 @@ fn serve(socket: TcpStream, mut client: impl Client) -> io::Result<()> {
     drop(outbound);
     result
 }
-struct LiveGuard(Arc<AtomicUsize>);
-impl Drop for LiveGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+pub(crate) fn accept_loop<C: Client + Send + 'static>(
+    incoming: impl Iterator<Item = io::Result<TcpStream>>,
+    max_clients: Arc<AtomicUsize>,
+    live: Arc<AtomicUsize>,
+    factory: impl Fn(u64) -> C,
+) -> io::Result<()> {
+    mark_accept_thread();
+    for (id, entry) in incoming.enumerate() {
+        let Some(mut socket) = accepted(entry) else {
+            continue;
+        };
+        let current = live.load(Ordering::Acquire);
+        if current >= max_clients.load(Ordering::Acquire) {
+            let _ = socket.write_all(b"-ERR max number of clients reached\r\n");
+            continue;
+        }
+        live.fetch_add(1, Ordering::Release);
+        let guard = LiveGuard(live.clone());
+        let c = factory(id as u64 + 1);
+        let socket = Conn(socket);
+        // Without a thread, dropping the closure refuses the client and frees its slot.
+        let _ = spawn(format!("client-{id}"), move || {
+            let _guard = guard;
+            let _ = serve(socket, c);
+        });
     }
+    Ok(())
 }
 pub fn listen<C: Client + Send + 'static>(
     listener: TcpListener,
@@ -683,24 +706,7 @@ pub fn listen_with_limit<C: Client + Send + 'static>(
     factory: impl Fn(u64) -> C,
 ) -> io::Result<()> {
     let live = Arc::new(AtomicUsize::new(0));
-    for (id, entry) in listener.incoming().enumerate() {
-        let mut socket = entry?;
-        let current = live.load(Ordering::Acquire);
-        if current >= max_clients.load(Ordering::Acquire) {
-            let _ = socket.write_all(b"-ERR max number of clients reached\r\n");
-            continue;
-        }
-        live.fetch_add(1, Ordering::Release);
-        let guard = LiveGuard(live.clone());
-        let c = factory(id as u64 + 1);
-        thread::Builder::new()
-            .name(format!("client-{id}"))
-            .spawn(move || {
-                let _guard = guard;
-                let _ = serve(socket, c);
-            })?;
-    }
-    Ok(())
+    accept_loop(listener.incoming(), max_clients, live, factory)
 }
 
 #[cfg(test)]
