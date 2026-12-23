@@ -12,7 +12,7 @@ mod script;
 mod shard;
 mod wait;
 pub use acl::Acl;
-pub use fast::{FastRead, SharedBulk};
+pub use fast::{FastRead, READ_BLOCK, SharedBulk, WRITE_BLOCK};
 pub use memory::{MemoryPolicy, human_bytes, parse_memory_bytes};
 use overlay::{Base, Changes, Overlay};
 pub use pubsub::{PubSub, PushSink};
@@ -29,7 +29,7 @@ use std::{
     path::Path,
     sync::{Arc, RwLockWriteGuard},
 };
-#[inline]
+#[inline(always)]
 fn owner_hash(hash: u64, n: usize) -> usize {
     let index = hash as usize;
     if n.is_power_of_two() {
@@ -45,8 +45,14 @@ fn owner(id: &Id, n: usize) -> usize {
     owner_parts(id.0, &id.1, n)
 }
 type KeyspaceHook = (fn(u8, &[u8], &str), fn() -> bool);
+#[repr(C, align(64))]
+struct HotEngineFlags {
+    fast_blocked: std::sync::atomic::AtomicU8,
+    blockers: std::sync::atomic::AtomicUsize,
+}
 pub struct Engine {
-    shards: Vec<Arc<Shard>>,
+    hot: HotEngineFlags,
+    shards: Box<[Shard]>,
     journal: std::sync::OnceLock<FileJournal>,
     native_journal: bool,
     feed: rr_replication::Feed,
@@ -61,7 +67,6 @@ pub struct Engine {
     upstream_connected: std::sync::atomic::AtomicBool,
     upstream_stop: std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     notify: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
-    blockers: std::sync::atomic::AtomicUsize,
     pub(crate) clock: Arc<TrueTime>,
     pub(crate) locks: std::sync::Mutex<locks::LockTable>,
     pub(crate) loading: std::sync::atomic::AtomicBool,
@@ -69,7 +74,6 @@ pub struct Engine {
     maxmemory: std::sync::atomic::AtomicU64,
     maxmemory_policy: std::sync::atomic::AtomicU8,
     used: std::sync::atomic::AtomicU64,
-    fast_blocked: std::sync::atomic::AtomicU8,
     fast_modules: std::sync::atomic::AtomicBool,
     lua_time_limit_ms: std::sync::atomic::AtomicU64,
     keyspace_hook: std::sync::OnceLock<KeyspaceHook>,
@@ -94,14 +98,15 @@ impl Engine {
         clock: Arc<TrueTime>,
     ) -> io::Result<Arc<Self>> {
         assert!((1..=64).contains(&n));
-        let shards: Vec<_> = (0..n)
-            .map(|_| Arc::new(Shard::new(Store::default())))
-            .collect();
+        let shards: Box<[Shard]> = (0..n)
+            .map(|_| Shard::new(Store::default()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let journal = path
             .map(|p| {
                 FileJournal::open(p, |batch: Changes| {
                     for (k, v) in batch {
-                        shards[owner(&k, n)].write().unwrap().replace(k, v);
+                        shards[owner(&k, n)].write_guard().replace(k, v);
                     }
                 })
             })
@@ -115,6 +120,10 @@ impl Engine {
             fast_bits |= fast::WRITE_BLOCK;
         }
         Ok(Arc::new(Self {
+            hot: HotEngineFlags {
+                fast_blocked: std::sync::atomic::AtomicU8::new(fast_bits),
+                blockers: std::sync::atomic::AtomicUsize::new(0),
+            },
             shards,
             native_journal: journal.is_some(),
             journal: journal.map(std::sync::OnceLock::from).unwrap_or_default(),
@@ -130,7 +139,6 @@ impl Engine {
             upstream_connected: Default::default(),
             upstream_stop: std::sync::Mutex::new(None),
             notify: Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
-            blockers: std::sync::atomic::AtomicUsize::new(0),
             clock,
             locks: std::sync::Mutex::new(locks::LockTable::default()),
             loading: std::sync::atomic::AtomicBool::new(false),
@@ -140,7 +148,6 @@ impl Engine {
                 memory::MemoryPolicy::NoEviction as u8,
             ),
             used: std::sync::atomic::AtomicU64::new(0),
-            fast_blocked: std::sync::atomic::AtomicU8::new(fast_bits),
             fast_modules: std::sync::atomic::AtomicBool::new(false),
             lua_time_limit_ms: std::sync::atomic::AtomicU64::new(5000),
             keyspace_hook: std::sync::OnceLock::new(),
@@ -195,6 +202,11 @@ impl Engine {
     pub fn replica_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.replica.clone()
     }
+    pub fn set_replica(&self, value: bool) {
+        self.replica
+            .store(value, std::sync::atomic::Ordering::Release);
+        self.refresh_fast_blocked();
+    }
     pub fn is_replica(&self) -> bool {
         self.replica.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -237,14 +249,15 @@ impl Engine {
         let view = self.clock_view();
         let t = view.now();
         let raw = view.bounded && !view.trusted;
-        let guards: Vec<_> = self.shards.iter().map(|s| s.read().unwrap()).collect();
+        let guards: Vec<_> = self.shards.iter().map(|s| s.read_guard()).collect();
         let mut out = Vec::new();
         for guard in guards {
-            out.extend(if raw {
+            let iter = if raw {
                 guard.raw_keys(None)
             } else {
                 guard.keys(None, t)
-            });
+            };
+            out.extend(iter.into_iter().filter(|(db, _)| *db != locks::LEASE_DB));
         }
         out
     }
@@ -254,7 +267,7 @@ impl Engine {
         let view = self.clock_view();
         let t = view.now();
         let raw = view.bounded && !view.trusted;
-        let guard = self.shards[owner(&id, n)].read().unwrap();
+        let guard = self.shards[owner(&id, n)].read_guard();
         if raw {
             guard.raw_get(&id).cloned()
         } else {
@@ -267,7 +280,7 @@ impl Engine {
         let view = self.clock_view();
         let t = view.now();
         let raw = view.bounded && !view.trusted;
-        let guard = self.shards[owner(&id, n)].read().unwrap();
+        let guard = self.shards[owner(&id, n)].read_guard();
         if raw {
             guard.raw_get(&id).is_some()
         } else {
@@ -295,23 +308,22 @@ impl Engine {
     }
     #[inline(always)]
     pub(crate) fn notify_change_fast(&self) {
-        if self.blockers.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        if self.hot.blockers.load(std::sync::atomic::Ordering::Acquire) != 0 {
             self.notify_change();
         }
     }
     fn notify_change(&self) {
-        if self.blockers.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        if self.hot.blockers.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return;
         }
         let (lock, cv) = &*self.notify;
-        if let Ok(mut g) = lock.lock() {
-            *g += 1;
-            cv.notify_all();
-        }
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *g += 1;
+        cv.notify_all();
     }
     fn notify_generation(&self) -> u64 {
         let (lock, _) = &*self.notify;
-        *lock.lock().unwrap()
+        *lock.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn wait_change(&self, generation: u64, timeout: Option<std::time::Duration>) {
         let (lock, cv) = &*self.notify;
@@ -331,6 +343,7 @@ struct BlockingGuard {
 impl Drop for BlockingGuard {
     fn drop(&mut self) {
         self.engine
+            .hot
             .blockers
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
@@ -340,7 +353,7 @@ impl Connection {
         for (k, watch) in std::mem::take(&mut self.watched) {
             drop(watch);
             let n = self.engine.shards.len();
-            self.engine.shards[owner(&k, n)].write().unwrap().prune(&k);
+            self.engine.shards[owner(&k, n)].write_guard().prune(&k);
         }
     }
     pub fn watch(&mut self, db: u8, keys: &[Vec<u8>]) {
@@ -387,6 +400,7 @@ impl Connection {
             }
         };
         self.engine
+            .hot
             .blockers
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let _blocking_guard = BlockingGuard {
@@ -479,7 +493,7 @@ impl Connection {
         clock_view: clock::ClockView,
     ) -> Reply {
         if op.read_only() {
-            let guard = self.engine.shards[idx].read().unwrap();
+            let guard = self.engine.shards[idx].read_guard();
             if acl_prechecked && !clock_view.bounded && op.name == "GET" && op.args.len() == 1 {
                 let key = op.args.pop().unwrap();
                 return match guard.get(&(db, key), clock_view.now()) {
@@ -496,7 +510,7 @@ impl Connection {
             debug_assert!(changes.is_empty());
             return reply;
         }
-        let mut guard = self.engine.shards[idx].write().unwrap();
+        let mut guard = self.engine.shards[idx].write_guard();
         // A runtime AOF cut may have completed while this operation waited.
         if self.engine.journal.get().is_some() {
             drop(guard);
@@ -610,7 +624,7 @@ impl Connection {
         }
         let mut guards: BTreeMap<usize, RwLockWriteGuard<'_, Store>> = BTreeMap::new();
         for &i in &owners {
-            guards.insert(i, engine.shards[i].write().unwrap());
+            guards.insert(i, engine.shards[i].write_guard());
         }
         if trusted {
             for guard in guards.values_mut() {
@@ -726,8 +740,15 @@ impl Connection {
         };
         let mut published = None;
         if engine.feed.active() && !repl_changes.is_empty() {
-            let frame = rr_persistence::aof::encode(repl_changes);
-            engine.feed.publish(frame);
+            if aof_filtered.is_none()
+                && repl_filtered.is_none()
+                && let Some(shared) = aof_frame.as_ref()
+            {
+                engine.feed.publish(shared.clone());
+            } else {
+                let frame = rr_persistence::aof::encode(repl_changes);
+                engine.feed.publish(frame);
+            }
             published = Some(engine.feed.offset());
         }
         let mut groups = BTreeMap::<usize, Changes>::new();

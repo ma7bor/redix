@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     thread,
 };
@@ -30,6 +30,7 @@ pub struct Admin {
     pub engine: Arc<Engine>,
     pub replica: std::sync::Arc<AtomicBool>,
     pub port: std::sync::atomic::AtomicU16,
+    pub maxclients: Arc<AtomicUsize>,
     file: Option<PathBuf>,
     saving: AtomicBool,
     last: AtomicI64,
@@ -42,23 +43,44 @@ pub struct Admin {
 }
 impl Admin {
     pub fn register_replica(&self, id: u64, stream: TcpStream, port: u16) {
-        self.replicas.lock().unwrap().insert(id, stream);
+        self.replicas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, stream);
         if port != 0 {
-            self.replica_ports.lock().unwrap().insert(id, port);
+            self.replica_ports
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, port);
         }
     }
     pub fn unregister_client(&self, id: u64) {
-        self.replicas.lock().unwrap().remove(&id);
-        self.replica_ports.lock().unwrap().remove(&id);
+        self.replicas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        self.replica_ports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
     }
     pub(crate) fn register_acl_client(&self, id: u64, state: Arc<Mutex<ClientAclState>>) {
-        self.acl_clients.lock().unwrap().insert(id, state);
+        self.acl_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, state);
     }
     pub(crate) fn unregister_acl_client(&self, id: u64) {
-        self.acl_clients.lock().unwrap().remove(&id);
+        self.acl_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
     }
     pub(crate) fn take_pending_acl_kill(&self, id: u64) -> bool {
-        self.pending_acl_kills.lock().unwrap().remove(&id)
+        self.pending_acl_kills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id)
     }
     fn recheck_acl_clients(&self, current_id: u64) {
         let states: Vec<(u64, Arc<Mutex<ClientAclState>>)> = self
@@ -71,7 +93,7 @@ impl Admin {
         let acl = self.engine.acl();
         for (id, state) in states {
             let outbound = {
-                let snap = state.lock().unwrap();
+                let snap = state.lock().unwrap_or_else(|e| e.into_inner());
                 let mut inactive = !acl.user_active(&snap.user);
                 if !inactive && (!snap.channels.is_empty() || !snap.patterns.is_empty()) {
                     inactive = snap.provenance.iter().any(|user| !acl.user_active(user))
@@ -79,7 +101,10 @@ impl Admin {
                 }
                 if inactive {
                     if id == current_id {
-                        self.pending_acl_kills.lock().unwrap().insert(id);
+                        self.pending_acl_kills
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(id);
                         None
                     } else {
                         snap.outbound.clone()
@@ -106,7 +131,7 @@ impl Admin {
         let mut config = BTreeMap::new();
         for (k, v) in [
             ("databases", "16"),
-            ("maxclients", "256"),
+            ("maxclients", "10000"),
             ("timeout", "0"),
             ("appendonly", "no"),
             ("save", ""),
@@ -160,6 +185,13 @@ impl Admin {
                 b"no".to_vec()
             },
         );
+        let maxclients = config
+            .get("maxclients")
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(10000);
+        config.insert("maxclients".into(), maxclients.to_string().into_bytes());
         let maxmemory = config
             .get("maxmemory")
             .and_then(|v| rr_engine::parse_memory_bytes(v))
@@ -187,6 +219,7 @@ impl Admin {
             engine,
             replica,
             port: std::sync::atomic::AtomicU16::new(0),
+            maxclients: Arc::new(AtomicUsize::new(maxclients)),
             file,
             saving: AtomicBool::new(false),
             last: AtomicI64::new(seconds()),
@@ -260,7 +293,7 @@ impl Admin {
                         .as_deref()
                         .is_none_or(|t| t == b"replica" || t == b"slave")
                 {
-                    let mut reps = self.replicas.lock().unwrap();
+                    let mut reps = self.replicas.lock().unwrap_or_else(|e| e.into_inner());
                     for (_, sock) in reps.drain() {
                         let _ = sock.shutdown(Shutdown::Both);
                         killed += 1;
@@ -269,7 +302,7 @@ impl Admin {
                 return Some(Reply::Int(killed));
             }
             if sub == b"LIST" {
-                let reps = self.replicas.lock().unwrap();
+                let reps = self.replicas.lock().unwrap_or_else(|e| e.into_inner());
                 let mut out = String::new();
                 for id in reps.keys() {
                     out.push_str(&format!("id={id} flags=S db=0 cmd=psync\n"));
@@ -293,8 +326,8 @@ impl Admin {
         {
             if a[1].eq_ignore_ascii_case(b"NO") && a[2].eq_ignore_ascii_case(b"ONE") {
                 self.engine.stop_replication();
-                self.replica.store(false, Ordering::Release);
-                *self.master.lock().unwrap() = None;
+                self.engine.set_replica(false);
+                *self.master.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 return Some(OK);
             }
             let host = String::from_utf8_lossy(&a[1]).to_string();
@@ -305,8 +338,8 @@ impl Admin {
             if port == my_port && (host == "127.0.0.1" || host == "localhost") {
                 return Some(Reply::err("ERR Can't replicate myself"));
             }
-            self.replica.store(true, Ordering::Release);
-            *self.master.lock().unwrap() = Some((host.clone(), port));
+            self.engine.set_replica(true);
+            *self.master.lock().unwrap_or_else(|e| e.into_inner()) = Some((host.clone(), port));
             let engine = self.engine.clone();
             let my_port = self.port.load(Ordering::Acquire);
             let _ = thread::Builder::new()

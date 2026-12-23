@@ -23,6 +23,7 @@ impl Engine {
             return Err(io::Error::other("choose one recovery source"));
         }
         let mut engine = Self::open_with_clock(n, journal, clock)?;
+        engine.sync_locks_from_store();
         if let Some(p) = rdb
             && p.try_exists()?
         {
@@ -38,9 +39,10 @@ impl Engine {
                 .set(log)
                 .map_err(|_| io::Error::other("journal already open"))?;
             engine.refresh_fast_blocked();
+            engine.sync_locks_from_store();
         }
         for shard in &engine.shards {
-            shard.write().unwrap().reset_changes();
+            shard.write_guard().reset_changes();
         }
         Ok(engine)
     }
@@ -48,7 +50,9 @@ impl Engine {
     /// Publish the writer at the same shard-ordered cut as the initial RDB image.
     /// A pre-existing file must be loaded at startup, never silently replaced.
     pub fn enable_aof(&self, path: &Path) -> io::Result<()> {
-        let guards: Vec<_> = self.shards.iter().map(|s| s.write().unwrap()).collect();
+        // Global lock order: `self.locks` before `self.shards[0..n]`.
+        let locks_guard = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        let guards: Vec<_> = self.shards.iter().map(|s| s.write_guard()).collect();
         if self.aof_enabled() {
             return Ok(());
         }
@@ -59,7 +63,7 @@ impl Engine {
             at: self.snapshot_cutoff(),
             images: guards.iter().map(|g| g.image()).collect(),
             functions: self.scripts.library_codes(),
-            extras: self.extras.lock().unwrap().clone(),
+            extras: self.extras_with_locks_locked(&locks_guard),
         };
         let log = FileJournal::create_aof(path, &image.encode())?;
         self.journal
@@ -67,6 +71,7 @@ impl Engine {
             .map_err(|_| io::Error::other("journal already open"))?;
         self.refresh_fast_blocked();
         drop(guards);
+        drop(locks_guard);
         Ok(())
     }
     fn load_aof(engine: &mut Arc<Self>, p: &Path) -> io::Result<Option<FileJournal>> {
@@ -160,6 +165,7 @@ impl Engine {
         if !previous {
             self.set_loading(false);
         }
+        self.sync_locks_from_store();
         match result {
             Reply::Array(replies) => {
                 if let Some(e) = replies.iter().find_map(|r| match r {
@@ -200,8 +206,8 @@ impl Engine {
                 .restore_library(code, false)
                 .map_err(|_| io::Error::other("invalid function library in RDB"))?;
         }
-        *self.extras.lock().unwrap() = decoded.extras;
-        let mut guards: Vec<_> = self.shards.iter().map(|s| s.write().unwrap()).collect();
+        self.restore_extras(&decoded.extras);
+        let mut guards: Vec<_> = self.shards.iter().map(|s| s.write_guard()).collect();
         self.saved_changes
             .store(0, std::sync::atomic::Ordering::Release);
         for (guard, mut state) in guards.iter_mut().zip(stores) {
@@ -211,11 +217,14 @@ impl Engine {
         drop(guards);
         self.recompute_used();
         self.clear_access();
+        self.sync_locks_from_store();
         Ok(())
     }
     fn cut(&self, subscribe: bool) -> (Snapshot, Option<(Subscription, String, u64)>, u64) {
         let at = self.snapshot_cutoff();
-        let guards: Vec<_> = self.shards.iter().map(|s| s.read().unwrap()).collect();
+        // Global lock order: `self.locks` before `self.shards[0..n]`.
+        let locks_guard = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        let guards: Vec<_> = self.shards.iter().map(|s| s.read_guard()).collect();
         let images = guards.iter().map(|guard| guard.image()).collect();
         let changes = guards.iter().map(|g| g.changes()).sum();
         let sub = subscribe.then(|| {
@@ -223,13 +232,15 @@ impl Engine {
             self.mark_feed_active();
             sub
         });
+        let extras = self.extras_with_locks_locked(&locks_guard);
         drop(guards);
+        drop(locks_guard);
         (
             Snapshot {
                 at,
                 images,
                 functions: self.scripts.library_codes(),
-                extras: self.extras.lock().unwrap().clone(),
+                extras,
             },
             sub,
             changes,
@@ -243,11 +254,7 @@ impl Engine {
         Ok(())
     }
     pub fn unsaved_changes(&self) -> u64 {
-        let total: u64 = self
-            .shards
-            .iter()
-            .map(|s| s.read().unwrap().changes())
-            .sum();
+        let total: u64 = self.shards.iter().map(|s| s.read_guard().changes()).sum();
         total.saturating_sub(
             self.saved_changes
                 .load(std::sync::atomic::Ordering::Acquire),
@@ -272,7 +279,12 @@ impl Engine {
         self.follow_addr("127.0.0.1", port)
     }
     pub fn stop_replication(&self) {
-        if let Some(flag) = self.upstream_stop.lock().unwrap().take() {
+        if let Some(flag) = self
+            .upstream_stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             flag.store(true, std::sync::atomic::Ordering::Release);
         }
     }
@@ -299,7 +311,7 @@ impl Engine {
         let engine = self.clone();
         let host = host.to_string();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        *self.upstream_stop.lock().unwrap() = Some(stop.clone());
+        *self.upstream_stop.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop.clone());
         thread::Builder::new()
             .name("upstream".into())
             .spawn(move || {

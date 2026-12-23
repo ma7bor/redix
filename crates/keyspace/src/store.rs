@@ -142,18 +142,23 @@ impl Watch {
         self.0.load(Ordering::Acquire) || self.1.is_some_and(|d| d < now)
     }
 }
-// Keep the only per-overwrite counter first. On the aligned shard this keeps
-// it next to the write lock instead of dirtying another cache line on SET.
+// Keep the only per-overwrite counter first so it shares the shard's cache
+// line with the RwLock and table header instead of dirtying a second line on SET.
 #[repr(C)]
 #[derive(Default)]
 pub struct Store {
     changes: u64,
     values: Page,
+    has_watches: bool,
     watches: HashMap<Id, Weak<AtomicBool>>,
     deadlines: BTreeSet<(i64, Id)>,
 }
+
+const _: () = assert!(std::mem::offset_of!(Store, changes) == 0);
+
 impl Store {
     /// Count committed changes locally under the existing shard write guard.
+    #[inline]
     pub fn changes(&self) -> u64 {
         self.changes
     }
@@ -176,6 +181,7 @@ impl Store {
             *slot = Arc::downgrade(&a);
             a
         });
+        self.has_watches = true;
         Watch(flag, deadline)
     }
     /// Remove expired keys and return the approximate bytes reclaimed.
@@ -237,6 +243,10 @@ impl Store {
     pub fn lookup_handle_hashed(&self, db: u8, key: &[u8], hash: u64) -> Option<EntryLookup<'_>> {
         self.values.lookup_handle(db, key, hash)
     }
+    #[inline(always)]
+    pub fn fast_get_hashed(&self, db: u8, key: &[u8], hash: u64) -> FastLookup<'_> {
+        self.values.fast_lookup(db, key, hash)
+    }
     pub fn has_deadlines(&self) -> bool {
         self.values
             .iter()
@@ -246,10 +256,11 @@ impl Store {
         !self.deadlines.is_empty()
     }
     pub fn replace(&mut self, k: Id, v: Option<Entry>) {
-        if !self.watches.is_empty()
-            && let Some(a) = self.watches.remove(&k).and_then(|w| w.upgrade())
-        {
-            a.store(true, Ordering::Release)
+        if self.has_watches {
+            if let Some(a) = self.watches.remove(&k).and_then(|w| w.upgrade()) {
+                a.store(true, Ordering::Release)
+            }
+            self.has_watches = !self.watches.is_empty();
         }
         let hash = rr_kernel::key_hash(k.0, &k.1);
         match v {
@@ -285,7 +296,7 @@ impl Store {
     #[inline(always)]
     pub fn replace_string_hashed(&mut self, db: u8, key: &[u8], value: &[u8], hash: u64) {
         self.changes = self.changes.wrapping_add(1);
-        if self.watches.is_empty()
+        if !self.has_watches
             && value.len() < rr_kernel::SHARED_REPLY_MIN
             && let Some(slot) = self.values.find_slot_mut(db, key, hash)
             && let EntryRef::Inline { plain: true, entry } = &mut slot.entry
@@ -299,11 +310,12 @@ impl Store {
     #[cold]
     #[inline(never)]
     fn replace_string_hashed_slow(&mut self, db: u8, key: &[u8], value: &[u8], hash: u64) {
-        if !self.watches.is_empty() {
+        if self.has_watches {
             let owned = (db, key.to_vec());
             if let Some(a) = self.watches.remove(&owned).and_then(|w| w.upgrade()) {
                 a.store(true, Ordering::Release);
             }
+            self.has_watches = !self.watches.is_empty();
         }
         if let Some(pos) = self.values.find(db, key, hash) {
             let slot = self.values.slot_mut(pos);
@@ -330,8 +342,16 @@ impl Store {
     pub fn prune(&mut self, k: &Id) {
         if self.watches.get(k).is_some_and(|w| w.strong_count() == 0) {
             self.watches.remove(k);
+            self.has_watches = !self.watches.is_empty();
         }
     }
+}
+
+pub enum FastLookup<'a> {
+    Missing,
+    PlainInline(&'a Entry),
+    Inline(&'a Entry),
+    Shared(&'a Arc<Entry>),
 }
 
 pub enum EntryLookup<'a> {
@@ -356,13 +376,16 @@ impl<'a> EntryLookup<'a> {
     }
 }
 #[derive(Clone)]
+#[repr(u8)]
 enum EntryRef {
-    // The flag fits beside the discriminant in the existing 64-byte slot.
+    Empty = 0,
+    Deleted = 1,
+    // The flag fits beside the discriminant in the existing 16-byte field.
     // Only replace and reset_string can change the boxed entry's metadata.
-    Inline { plain: bool, entry: Box<Entry> },
-    Shared(Arc<Entry>),
+    Inline { plain: bool, entry: Box<Entry> } = 2,
+    Shared(Arc<Entry>) = 3,
 }
-const _: () = assert!(std::mem::size_of::<EntryRef>() <= 32);
+const _: () = assert!(std::mem::size_of::<EntryRef>() == 16);
 impl EntryRef {
     #[inline]
     fn plain(entry: &Entry) -> bool {
@@ -388,6 +411,7 @@ impl EntryRef {
         match self {
             Self::Inline { entry, .. } => entry,
             Self::Shared(entry) => entry,
+            Self::Empty | Self::Deleted => unreachable!(),
         }
     }
     #[inline]
@@ -424,11 +448,21 @@ impl EntryRef {
     }
 }
 #[derive(Clone)]
-#[repr(align(64))]
+#[repr(C, align(64))]
 struct Slot {
-    key: Id,
     entry: EntryRef,
+    key: Id,
     short_key: [u8; 16],
+}
+impl Slot {
+    #[inline]
+    const fn empty() -> Self {
+        Self {
+            entry: EntryRef::Empty,
+            key: (0, Vec::new()),
+            short_key: [0; 16],
+        }
+    }
 }
 #[inline(always)]
 fn slot_key_eq(slot: &Slot, key: &[u8]) -> bool {
@@ -445,15 +479,10 @@ fn slot_key_eq(slot: &Slot, key: &[u8]) -> bool {
     }
     stored.as_slice() == key
 }
-#[derive(Clone)]
-#[repr(align(64))]
-enum Cell {
-    Empty,
-    Deleted,
-    Occupied(Slot),
-}
+type Cell = Slot;
 const _: () = assert!(std::mem::size_of::<Slot>() == 64);
 const _: () = assert!(std::mem::size_of::<Cell>() == 64);
+const _: () = assert!(std::mem::offset_of!(Slot, entry) == 0);
 const PAGE_MIN: usize = 8;
 
 #[derive(Clone, Default)]
@@ -471,20 +500,20 @@ impl Page {
         let mask = self.cells.len() - 1;
         let mut i = (hash >> 32) as usize & mask;
         let pos = loop {
-            match &self.cells[i] {
-                Cell::Empty => return None,
-                Cell::Deleted => {}
-                Cell::Occupied(slot) if slot.key.0 == db && slot_key_eq(slot, key) => {
+            let slot = &self.cells[i];
+            match &slot.entry {
+                EntryRef::Empty => return None,
+                EntryRef::Deleted => {}
+                EntryRef::Inline { .. } | EntryRef::Shared(_)
+                    if slot.key.0 == db && slot_key_eq(slot, key) =>
+                {
                     break i;
                 }
-                Cell::Occupied(_) => {}
+                _ => {}
             }
             i = (i + 1) & mask;
         };
-        match &mut self.cells[pos] {
-            Cell::Occupied(slot) => Some(slot),
-            _ => unreachable!(),
-        }
+        Some(&mut self.cells[pos])
     }
     #[inline(always)]
     fn find(&self, db: u8, key: &[u8], hash: u64) -> Option<usize> {
@@ -494,13 +523,16 @@ impl Page {
         let mask = self.cells.len() - 1;
         let mut i = (hash >> 32) as usize & mask;
         loop {
-            match &self.cells[i] {
-                Cell::Empty => return None,
-                Cell::Deleted => {}
-                Cell::Occupied(slot) if slot.key.0 == db && slot_key_eq(slot, key) => {
+            let slot = &self.cells[i];
+            match &slot.entry {
+                EntryRef::Empty => return None,
+                EntryRef::Deleted => {}
+                EntryRef::Inline { .. } | EntryRef::Shared(_)
+                    if slot.key.0 == db && slot_key_eq(slot, key) =>
+                {
                     return Some(i);
                 }
-                Cell::Occupied(_) => {}
+                _ => {}
             }
             i = (i + 1) & mask;
         }
@@ -508,10 +540,7 @@ impl Page {
     #[inline]
     fn get_borrowed(&self, db: u8, key: &[u8], hash: u64) -> Option<&Entry> {
         let pos = self.find(db, key, hash)?;
-        match &self.cells[pos] {
-            Cell::Occupied(slot) => Some(slot.entry.as_ref()),
-            _ => None,
-        }
+        Some(self.cells[pos].entry.as_ref())
     }
     #[inline(always)]
     fn find_slot(&self, db: u8, key: &[u8], hash: u64) -> Option<&Slot> {
@@ -521,15 +550,30 @@ impl Page {
         let mask = self.cells.len() - 1;
         let mut i = (hash >> 32) as usize & mask;
         loop {
-            match &self.cells[i] {
-                Cell::Empty => return None,
-                Cell::Deleted => {}
-                Cell::Occupied(slot) if slot.key.0 == db && slot_key_eq(slot, key) => {
+            let slot = &self.cells[i];
+            match &slot.entry {
+                EntryRef::Empty => return None,
+                EntryRef::Deleted => {}
+                EntryRef::Inline { .. } | EntryRef::Shared(_)
+                    if slot.key.0 == db && slot_key_eq(slot, key) =>
+                {
                     return Some(slot);
                 }
-                Cell::Occupied(_) => {}
+                _ => {}
             }
             i = (i + 1) & mask;
+        }
+    }
+    #[inline(always)]
+    fn fast_lookup(&self, db: u8, key: &[u8], hash: u64) -> FastLookup<'_> {
+        let Some(slot) = self.find_slot(db, key, hash) else {
+            return FastLookup::Missing;
+        };
+        match &slot.entry {
+            EntryRef::Inline { plain: true, entry } => FastLookup::PlainInline(entry),
+            EntryRef::Inline { entry, .. } => FastLookup::Inline(entry),
+            EntryRef::Shared(entry) => FastLookup::Shared(entry),
+            EntryRef::Empty | EntryRef::Deleted => FastLookup::Missing,
         }
     }
     #[inline(always)]
@@ -538,22 +582,20 @@ impl Page {
         Some(match &slot.entry {
             EntryRef::Inline { entry, .. } => EntryLookup::Inline(entry),
             EntryRef::Shared(entry) => EntryLookup::Shared(entry),
+            EntryRef::Empty | EntryRef::Deleted => return None,
         })
     }
     #[inline]
     fn slot_mut(&mut self, pos: usize) -> &mut Slot {
-        match &mut self.cells[pos] {
-            Cell::Occupied(slot) => slot,
-            _ => unreachable!(),
-        }
+        &mut self.cells[pos]
     }
     fn grow(&mut self, capacity: usize) {
         let capacity = capacity.max(PAGE_MIN).next_power_of_two();
-        let old = std::mem::replace(&mut self.cells, vec![Cell::Empty; capacity]);
+        let old = std::mem::replace(&mut self.cells, vec![Slot::empty(); capacity]);
         self.len = 0;
         self.tombstones = 0;
-        for cell in old {
-            if let Cell::Occupied(slot) = cell {
+        for slot in old {
+            if matches!(slot.entry, EntryRef::Inline { .. } | EntryRef::Shared(_)) {
                 let hash = rr_kernel::key_hash(slot.key.0, &slot.key.1);
                 self.insert_no_grow(slot, hash);
             }
@@ -563,19 +605,19 @@ impl Page {
         let mask = self.cells.len() - 1;
         let mut i = (hash >> 32) as usize & mask;
         loop {
-            match &self.cells[i] {
-                Cell::Empty => {
-                    self.cells[i] = Cell::Occupied(slot);
+            match &self.cells[i].entry {
+                EntryRef::Empty => {
+                    self.cells[i] = slot;
                     self.len += 1;
                     return;
                 }
-                Cell::Occupied(_) => i = (i + 1) & mask,
-                Cell::Deleted => {
-                    self.cells[i] = Cell::Occupied(slot);
+                EntryRef::Deleted => {
+                    self.cells[i] = slot;
                     self.len += 1;
                     self.tombstones = self.tombstones.saturating_sub(1);
                     return;
                 }
+                EntryRef::Inline { .. } | EntryRef::Shared(_) => i = (i + 1) & mask,
             }
         }
     }
@@ -601,8 +643,8 @@ impl Page {
         }
         self.insert_no_grow(
             Slot {
-                key: id,
                 entry,
+                key: id,
                 short_key,
             },
             hash,
@@ -610,19 +652,17 @@ impl Page {
     }
     fn remove_owned(&mut self, id: &Id, hash: u64) -> Option<EntryRef> {
         let pos = self.find(id.0, &id.1, hash)?;
-        match std::mem::replace(&mut self.cells[pos], Cell::Deleted) {
-            Cell::Occupied(slot) => {
-                self.len -= 1;
-                self.tombstones += 1;
-                Some(slot.entry)
-            }
-            _ => None,
-        }
+        let prev = std::mem::replace(&mut self.cells[pos], Slot::empty());
+        self.cells[pos].entry = EntryRef::Deleted;
+        self.len -= 1;
+        self.tombstones += 1;
+        Some(prev.entry)
     }
     fn iter(&self) -> impl Iterator<Item = (&Id, &Entry)> {
-        self.cells.iter().filter_map(|cell| match cell {
-            Cell::Occupied(slot) => Some((&slot.key, slot.entry.as_ref())),
-            _ => None,
+        self.cells.iter().filter_map(|slot| match &slot.entry {
+            EntryRef::Inline { entry, .. } => Some((&slot.key, entry.as_ref())),
+            EntryRef::Shared(entry) => Some((&slot.key, entry.as_ref())),
+            EntryRef::Empty | EntryRef::Deleted => None,
         })
     }
 }

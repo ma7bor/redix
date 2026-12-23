@@ -271,7 +271,7 @@ impl Cluster {
             }
         }
         if let Some((host, port, _)) = demote_to {
-            self.replica.store(true, Ordering::Release);
+            self.engine.set_replica(true);
             *self.master_addr.lock().unwrap() = Some((host.clone(), port));
             let engine = self.engine.clone();
             let client_port = self.client_port;
@@ -488,7 +488,7 @@ impl Cluster {
             st.last_vote_epoch = epoch;
         }
         self.engine.stop_replication();
-        self.replica.store(false, Ordering::Release);
+        self.engine.set_replica(false);
         *self.master_addr.lock().unwrap() = None;
         self.mark_dirty();
         self.save_config();

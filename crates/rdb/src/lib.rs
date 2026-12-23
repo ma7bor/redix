@@ -249,7 +249,7 @@ pub fn decode_prefix(buf: &[u8]) -> io::Result<(Decoded, usize)> {
             }
             254 => {
                 let d = count(&mut r)?;
-                if d >= 16 {
+                if d >= 16 && d != 255 {
                     return Err(bad());
                 }
                 db = d as u8;
@@ -257,8 +257,12 @@ pub fn decode_prefix(buf: &[u8]) -> io::Result<(Decoded, usize)> {
             252 => ttl = Some(i64::from_le_bytes(take(&mut r)?)),
             253 => ttl = Some(i64::from_le_bytes(take(&mut r)?) * 1000),
             250 => {
+                let k = string(&mut r)?;
                 let _ = string(&mut r)?;
-                let _ = string(&mut r)?;
+                if k == b"redix-locks-v1" {
+                    let end = base + (buf.len() - base - r.len());
+                    extras.push(buf[start..end].to_vec());
+                }
             }
             251 => {
                 count(&mut r)?;

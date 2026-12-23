@@ -14,7 +14,7 @@ impl Engine {
         }
         let mut guards: BTreeMap<usize, RwLockWriteGuard<'_, Store>> = BTreeMap::new();
         for (i, shard) in self.shards.iter().enumerate() {
-            guards.insert(i, shard.write().unwrap());
+            guards.insert(i, shard.write_guard());
         }
         let t = clock_view.now();
         if clock_view.trusted {

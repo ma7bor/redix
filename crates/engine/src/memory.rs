@@ -58,7 +58,7 @@ impl MemoryPolicy {
         })
     }
 
-    fn uses_access(self) -> bool {
+    pub(crate) fn uses_access(self) -> bool {
         matches!(
             self,
             Self::AllKeysLru | Self::AllKeysLfu | Self::VolatileLru | Self::VolatileLfu
@@ -139,16 +139,23 @@ impl Engine {
         if bytes == 0 {
             self.maxmemory.store(0, Ordering::Release);
             self.used.store(0, Ordering::Release);
-            self.access.lock().unwrap().entries.clear();
+            self.access
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .clear();
             self.refresh_fast_blocked();
             return;
         }
         // Hold all shard read locks while taking the baseline so no commit can
         // race the counter initialization.
-        let guards: Vec<_> = self.shards.iter().map(|s| s.read().unwrap()).collect();
+        let guards: Vec<_> = self.shards.iter().map(|s| s.read_guard()).collect();
         let mut total = 0u64;
         for guard in &guards {
             for (id, entry) in guard.iter() {
+                if id.0 == locks::LEASE_DB {
+                    continue;
+                }
                 total = total.saturating_add(entry_bytes(&id.1, entry) as u64);
             }
         }
@@ -166,15 +173,23 @@ impl Engine {
     pub fn set_maxmemory_policy(&self, policy: MemoryPolicy) {
         self.maxmemory_policy.store(policy as u8, Ordering::Release);
         if !policy.uses_access() {
-            self.access.lock().unwrap().entries.clear();
+            self.access
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .clear();
         }
+        self.refresh_fast_blocked();
     }
 
     fn scan_all_used(&self) -> u64 {
         let mut total = 0u64;
         for shard in &self.shards {
-            let guard = shard.read().unwrap();
+            let guard = shard.read_guard();
             for (id, entry) in guard.iter() {
+                if id.0 == locks::LEASE_DB {
+                    continue;
+                }
                 total = total.saturating_add(entry_bytes(&id.1, entry) as u64);
             }
         }
@@ -223,7 +238,11 @@ impl Engine {
     }
 
     pub(crate) fn clear_access(&self) {
-        self.access.lock().unwrap().entries.clear();
+        self.access
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .clear();
     }
 
     /// Run the eviction gate for commands handled outside the transaction
@@ -253,7 +272,7 @@ impl Engine {
         if !self.tracking_access() {
             return;
         }
-        let mut state = self.access.lock().unwrap();
+        let mut state = self.access.lock().unwrap_or_else(|e| e.into_inner());
         state.tick = state.tick.wrapping_add(1);
         let tick = state.tick;
         let entry = state
@@ -268,7 +287,11 @@ impl Engine {
         if !self.memory_enabled() {
             return;
         }
-        self.access.lock().unwrap().entries.remove(id);
+        self.access
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .remove(id);
     }
 }
 
@@ -359,7 +382,7 @@ impl Overlay<'_> {
             return Some(oom());
         }
         let mut candidates: Vec<Candidate> = {
-            let access = self.engine.access.lock().unwrap();
+            let access = self.engine.access.lock().unwrap_or_else(|e| e.into_inner());
             raw.into_iter()
                 .map(|raw| {
                     let (tick, freq) = access

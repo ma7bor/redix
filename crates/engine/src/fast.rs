@@ -8,23 +8,24 @@ pub enum FastRead<'a> {
     SharedString(Arc<SharedBulk>),
     WrongType,
 }
-pub(crate) const READ_BLOCK: u8 = 1;
-pub(crate) const WRITE_BLOCK: u8 = 2;
+pub const READ_BLOCK: u8 = 1;
+pub const WRITE_BLOCK: u8 = 2;
 
 impl Engine {
     pub(crate) fn refresh_fast_blocked(&self) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
         // Recompute on competing state transitions, so a stale refresh cannot
         // re-enable the borrowed write path after the AOF cut.
-        let _ = self.fast_blocked.fetch_update(AcqRel, Acquire, |_| {
+        let _ = self.hot.fast_blocked.fetch_update(AcqRel, Acquire, |_| {
             let mut bits = 0u8;
-            if self.memory_enabled()
+            let mem_on = self.memory_enabled();
+            if (mem_on && self.maxmemory_policy().uses_access())
                 || self.clock.enabled()
                 || self.loading.load(std::sync::atomic::Ordering::Acquire)
             {
                 bits |= READ_BLOCK;
             }
-            if self.journal.get().is_some() || self.feed.active() {
+            if mem_on || self.journal.get().is_some() || self.feed.active() || self.is_replica() {
                 bits |= WRITE_BLOCK;
             }
             if self.fast_modules.load(std::sync::atomic::Ordering::Relaxed) {
@@ -39,7 +40,7 @@ impl Engine {
     pub fn mark_modules_active(&self) {
         self.fast_modules
             .store(true, std::sync::atomic::Ordering::Release);
-        self.fast_blocked.fetch_or(
+        self.hot.fast_blocked.fetch_or(
             READ_BLOCK | WRITE_BLOCK,
             std::sync::atomic::Ordering::Release,
         );
@@ -47,7 +48,8 @@ impl Engine {
 
     pub(crate) fn set_loading(&self, value: bool) {
         if value {
-            self.fast_blocked
+            self.hot
+                .fast_blocked
                 .fetch_or(READ_BLOCK, std::sync::atomic::Ordering::Release);
             self.loading
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -59,12 +61,70 @@ impl Engine {
     }
 
     pub(crate) fn mark_feed_active(&self) {
-        self.fast_blocked
+        self.hot
+            .fast_blocked
             .fetch_or(WRITE_BLOCK, std::sync::atomic::Ordering::Release);
     }
 }
 
+#[cold]
+#[inline(never)]
+fn is_expired(engine: &Engine, deadline: i64) -> bool {
+    deadline < engine.clock_view().now()
+}
+
+#[inline(always)]
+fn eval_fast_lookup<'a>(engine: &Engine, lookup: rr_keyspace::FastLookup<'a>) -> FastRead<'a> {
+    match lookup {
+        rr_keyspace::FastLookup::Missing => FastRead::Missing,
+        rr_keyspace::FastLookup::PlainInline(entry) => match &entry.data {
+            rr_keyspace::Data::String(value) => FastRead::String(value.as_slice()),
+            _ => FastRead::WrongType,
+        },
+        rr_keyspace::FastLookup::Inline(entry) => {
+            if entry
+                .deadline
+                .is_some_and(|deadline| is_expired(engine, deadline))
+            {
+                FastRead::Missing
+            } else {
+                match &entry.data {
+                    rr_keyspace::Data::String(value) => FastRead::String(value.as_slice()),
+                    _ => FastRead::WrongType,
+                }
+            }
+        }
+        rr_keyspace::FastLookup::Shared(entry) => {
+            if entry
+                .deadline
+                .is_some_and(|deadline| is_expired(engine, deadline))
+            {
+                FastRead::Missing
+            } else {
+                match &entry.data {
+                    rr_keyspace::Data::String(value) => {
+                        let bytes = value.as_slice();
+                        if bytes.len() >= rr_kernel::SHARED_REPLY_MIN {
+                            FastRead::SharedString(entry.clone())
+                        } else {
+                            FastRead::String(bytes)
+                        }
+                    }
+                    _ => FastRead::WrongType,
+                }
+            }
+        }
+    }
+}
+
 impl Connection {
+    #[inline(always)]
+    pub fn fast_blocked(&self) -> u8 {
+        self.engine
+            .hot
+            .fast_blocked
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
     /// Borrowed, allocation-free read path for plain GET on the legacy
     /// in-memory configuration. Returns `None` without invoking `f` when the
     /// full overlay path is required (bounded clocks, loading).
@@ -89,42 +149,14 @@ impl Connection {
         seed: u64,
         f: impl FnOnce(FastRead<'_>) -> R,
     ) -> Option<R> {
-        if self
-            .engine
-            .fast_blocked
-            .load(std::sync::atomic::Ordering::Acquire)
-            & READ_BLOCK
-            != 0
-        {
+        if self.fast_blocked() & READ_BLOCK != 0 {
             return None;
         }
         let hash = rr_kernel::key_hash_with_seed(seed, db, key);
-        let shard = owner_hash(hash, self.engine.shards.len());
-        let guard = self.engine.shards[shard].read_short();
-        let result = match guard.lookup_handle_hashed(db, key, hash) {
-            None => FastRead::Missing,
-            Some(handle) => {
-                let entry = handle.entry();
-                if entry
-                    .deadline
-                    .is_some_and(|deadline| deadline < self.engine.clock_view().now())
-                {
-                    FastRead::Missing
-                } else {
-                    match &entry.data {
-                        rr_keyspace::Data::String(value) => {
-                            let bytes = value.as_slice();
-                            if bytes.len() >= rr_kernel::SHARED_REPLY_MIN {
-                                FastRead::SharedString(handle.into_shared())
-                            } else {
-                                FastRead::String(bytes)
-                            }
-                        }
-                        _ => FastRead::WrongType,
-                    }
-                }
-            }
-        };
+        let shards = &*self.engine.shards;
+        let shard = owner_hash(hash, shards.len());
+        let guard = shards[shard].read_guard();
+        let result = eval_fast_lookup(&self.engine, guard.fast_get_hashed(db, key, hash));
         Some(f(result))
     }
     /// Borrowed single-key overwrite for unconditional plain SET. Returns
@@ -145,18 +177,31 @@ impl Connection {
     ) -> bool {
         let engine = &self.engine;
         if engine
+            .hot
             .fast_blocked
             .load(std::sync::atomic::Ordering::Acquire)
             != 0
-            || engine.is_replica()
         {
             return false;
         }
+        self.fast_set_string_with_seed_prechecked(db, key, value, seed)
+    }
+    #[inline(always)]
+    pub fn fast_set_string_with_seed_prechecked(
+        &mut self,
+        db: u8,
+        key: &[u8],
+        value: &[u8],
+        seed: u64,
+    ) -> bool {
+        let engine = &self.engine;
         let hash = rr_kernel::key_hash_with_seed(seed, db, key);
-        let shard = owner_hash(hash, engine.shards.len());
-        let mut guard = engine.shards[shard].write_short();
+        let shards = &*engine.shards;
+        let shard = owner_hash(hash, shards.len());
+        let mut guard = shards[shard].write_guard();
         // Revalidate admission under the shard lock across persistence and feed cuts.
         if engine
+            .hot
             .fast_blocked
             .load(std::sync::atomic::Ordering::Acquire)
             != 0

@@ -1,46 +1,40 @@
-//! Cache-line-isolated shard lock and cache-version counter.
+//! Cache-line-isolated shard lock and store.
 use super::Store;
 use std::{
     ops::{Deref, DerefMut},
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct Shard {
     lock: RwLock<Store>,
 }
+const _: () = assert!(std::mem::align_of::<Shard>() == 128);
+
 impl Shard {
-    // The borrowed operations hold one lock for a short lookup or overwrite.
-    // Keep queue management off their uncontended path. Fall back to the
-    // ordinary blocking lock (including poison handling) after a bounded retry.
+    // Zero-spin fast path: keep RwLock wait-queue machinery off the uncontended
+    // path without speculative retries, falling straight into blocking acquire
+    // (with poison recovery) when contended.
     #[inline(always)]
-    pub(crate) fn read_short(&self) -> RwLockReadGuard<'_, Store> {
-        self.try_read().unwrap_or_else(|_| self.read_contended())
+    pub(crate) fn read_guard(&self) -> RwLockReadGuard<'_, Store> {
+        self.lock
+            .try_read()
+            .unwrap_or_else(|_| self.read_contended())
     }
     #[cold]
     #[inline(never)]
     fn read_contended(&self) -> RwLockReadGuard<'_, Store> {
-        for _ in 0..4 {
-            std::hint::spin_loop();
-            if let Ok(guard) = self.try_read() {
-                return guard;
-            }
-        }
-        self.read().unwrap()
+        self.lock.read().unwrap_or_else(|e| e.into_inner())
     }
     #[inline(always)]
-    pub(crate) fn write_short(&self) -> RwLockWriteGuard<'_, Store> {
-        self.try_write().unwrap_or_else(|_| self.write_contended())
+    pub(crate) fn write_guard(&self) -> RwLockWriteGuard<'_, Store> {
+        self.lock
+            .try_write()
+            .unwrap_or_else(|_| self.write_contended())
     }
     #[cold]
     #[inline(never)]
     fn write_contended(&self) -> RwLockWriteGuard<'_, Store> {
-        for _ in 0..4 {
-            std::hint::spin_loop();
-            if let Ok(guard) = self.try_write() {
-                return guard;
-            }
-        }
-        self.write().unwrap()
+        self.lock.write().unwrap_or_else(|e| e.into_inner())
     }
     pub(crate) fn new(store: Store) -> Self {
         Self {

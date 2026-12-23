@@ -262,7 +262,7 @@ fn channel_requirements(op: &Op) -> Vec<Vec<u8>> {
 
 impl Acl {
     fn check_op_inner(&self, user: &str, op: &Op) -> Result<(), Denial> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(u) = st.users.get(user) else {
             return Err(Denial {
                 reason: "command",
@@ -397,7 +397,7 @@ impl Acl {
         Ok(self.check_op_inner(user, &op).is_ok())
     }
     pub fn user_active(&self, user: &str) -> bool {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.users.get(user).is_some_and(|u| u.enabled)
     }
     pub fn subscriptions_allowed(
@@ -406,7 +406,7 @@ impl Acl {
         channels: &std::collections::BTreeSet<Vec<u8>>,
         patterns: &std::collections::BTreeSet<Vec<u8>>,
     ) -> bool {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(u) = st.users.get(user) else {
             return false;
         };
@@ -432,7 +432,7 @@ impl Acl {
         true
     }
     pub fn is_unrestricted(&self, user: &str) -> bool {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.users
             .get(user)
             .is_some_and(|u| u.enabled && u.root.is_unrestricted())
@@ -454,16 +454,19 @@ impl Acl {
         self.record(username, d.reason, context, &d.object, client);
     }
     pub fn log_reply(&self, count: Option<usize>) -> Reply {
-        self.log.lock().unwrap().reply(count)
+        self.log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reply(count)
     }
     pub fn log_reset(&self) {
-        self.log.lock().unwrap().reset();
+        self.log.lock().unwrap_or_else(|e| e.into_inner()).reset();
     }
     pub fn file(&self) -> Option<PathBuf> {
-        self.file.lock().unwrap().clone()
+        self.file.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
     pub fn set_file(&self, path: Option<PathBuf>) {
-        *self.file.lock().unwrap() = path;
+        *self.file.lock().unwrap_or_else(|e| e.into_inner()) = path;
     }
     pub fn load_file(&self, path: &Path) -> Result<(), Reply> {
         self.load_path(path)
@@ -479,7 +482,7 @@ impl Acl {
             .iter()
             .map(|r| String::from_utf8_lossy(r).to_string())
             .collect();
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut u = st
             .users
             .get(name)
@@ -512,7 +515,7 @@ impl Acl {
     }
     pub fn del_user(&self, names: &[String]) -> Result<i64, Reply> {
         let mut count = 0;
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for name in names {
             if name == "default" {
                 return Err(err("ERR The 'default' user cannot be removed"));
@@ -530,7 +533,13 @@ impl Acl {
         Ok(count)
     }
     pub fn users(&self) -> Vec<String> {
-        self.state.lock().unwrap().users.keys().cloned().collect()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .users
+            .keys()
+            .cloned()
+            .collect()
     }
     pub fn list(&self) -> Vec<String> {
         self.state
@@ -542,7 +551,7 @@ impl Acl {
             .collect()
     }
     pub fn get_user(&self, name: &str) -> Option<Reply> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let u = st.users.get(name)?;
         let mut flags = vec![if u.enabled { "on" } else { "off" }];
         if u.nopass {
@@ -569,7 +578,7 @@ impl Acl {
         ]))
     }
     pub fn authenticate(&self, username: Option<&str>, password: &[u8]) -> Result<String, Reply> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let name = username.unwrap_or("default");
         let Some(u) = st.users.get(name) else {
             return Err(err(
@@ -602,7 +611,7 @@ impl Acl {
             .is_none_or(|u| u.nopass)
     }
     pub fn set_default_password(&self, password: Option<&[u8]>) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(u) = st.users.get_mut("default") {
             u.passwords.clear();
             match password {
@@ -616,7 +625,7 @@ impl Acl {
         self.bump_generation();
     }
     pub fn authorize_channels(&self, user: &str, channels: &[&[u8]]) -> Result<(), Reply> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(u) = st.users.get(user) else {
             return Err(err("NOPERM User does not exist"));
         };
@@ -641,7 +650,7 @@ impl Acl {
         keys: &[&[u8]],
         channels: &[&[u8]],
     ) -> Result<(), Reply> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(u) = st.users.get(user) else {
             return Err(err("NOPERM User does not exist"));
         };
@@ -702,7 +711,7 @@ impl Acl {
         if !Self::known(&lc) {
             return Reply::Error(format!("ERR Command '{lc}' not found"));
         }
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(u) = st.users.get(user) else {
             return Reply::Error(format!("ERR User '{user}' not found"));
         };

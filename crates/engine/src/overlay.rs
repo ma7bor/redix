@@ -115,7 +115,10 @@ impl Dataset for Overlay<'_> {
                 }
             }
         }
-        let mut out: Vec<(u8, Vec<u8>)> = keys.into_iter().collect();
+        let mut out: Vec<(u8, Vec<u8>)> = keys
+            .into_iter()
+            .filter(|(d, _)| *d != locks::LEASE_DB)
+            .collect();
         out.sort();
         out
     }
@@ -387,7 +390,9 @@ impl Overlay<'_> {
             return Reply::err("ERR FUNCTION is not allowed from script");
         }
         if op.name == "SELECT" {
-            if let Some(d) = rr_kernel::integer(&op.args[0]).filter(|d| (0..16).contains(d)) {
+            if let Some(d) = rr_kernel::integer(&op.args[0]).filter(|d| {
+                (0..16).contains(d) || (self.loading && *d == i64::from(locks::LEASE_DB))
+            }) {
                 self.db = d as u8;
                 rr_kernel::OK
             } else {

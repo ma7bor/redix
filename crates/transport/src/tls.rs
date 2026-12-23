@@ -1,4 +1,4 @@
-use super::{Client, read_command_tls};
+use super::Client;
 use rr_kernel::Reply;
 use rr_resp::Protocol;
 use rustls::{
@@ -167,10 +167,9 @@ fn serve_tls(
     socket.set_write_timeout(Some(Duration::from_secs(30)))?;
     let conn = ServerConnection::new(config).map_err(|_| invalid("TLS handshake setup failed"))?;
     let mut tls = StreamOwned::new(conn, socket);
-    let mut pending = Vec::new();
     let mut p = Protocol::Resp2;
     loop {
-        let frame = match read_command_tls(&mut tls, &mut pending) {
+        let frame = match rr_resp::read(&mut tls) {
             Ok(Some(a)) => a,
             Ok(None) => break,
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
@@ -199,13 +198,30 @@ pub fn listen_tls<C: Client + Send + 'static>(
     config: Arc<ServerConfig>,
     factory: impl Fn(u64) -> C,
 ) -> io::Result<()> {
-    let live = Arc::new(());
+    listen_tls_with_limit(
+        listener,
+        config,
+        Arc::new(std::sync::atomic::AtomicUsize::new(
+            super::DEFAULT_MAX_CLIENTS,
+        )),
+        factory,
+    )
+}
+pub fn listen_tls_with_limit<C: Client + Send + 'static>(
+    listener: TcpListener,
+    config: Arc<ServerConfig>,
+    max_clients: Arc<std::sync::atomic::AtomicUsize>,
+    factory: impl Fn(u64) -> C,
+) -> io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let live = Arc::new(AtomicUsize::new(0));
     for (id, entry) in listener.incoming().enumerate() {
         let socket = entry?;
-        if Arc::strong_count(&live) > 256 {
+        if live.load(Ordering::Acquire) >= max_clients.load(Ordering::Acquire) {
             continue;
         }
-        let guard = live.clone();
+        live.fetch_add(1, Ordering::Release);
+        let guard = super::LiveGuard(live.clone());
         let c = factory(id as u64 + 1);
         let cfg = config.clone();
         thread::Builder::new()

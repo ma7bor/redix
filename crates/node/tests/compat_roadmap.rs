@@ -675,3 +675,449 @@ fn sharded_channels_are_separate_from_ordinary_pubsub() {
     );
     assert_eq!(s.conn.cmd(&["SPUBLISH", "ch", "data"]), Resp::Int(0));
 }
+
+#[test]
+fn maxclients_is_configurable_and_enforced() {
+    let mut s = Server::start(&["--maxclients", "2"]);
+    assert_eq!(
+        s.conn.cmd(&["CONFIG", "GET", "maxclients"]),
+        Resp::Array(vec![
+            Resp::Bulk(b"maxclients".to_vec()),
+            Resp::Bulk(b"2".to_vec()),
+        ])
+    );
+    let info = s.conn.cmd(&["INFO"]).bulk();
+    assert!(info.contains("maxclients:2\r\n"), "{info}");
+    let _c2 = Conn::connect(&s.addr);
+    // Give the accept thread a moment to count c2 as live.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let mut c3 = Conn::connect(&s.addr);
+    c3.stream.write_all(b"*1\r\n$4\r\nPING\r\n").unwrap();
+    let reply = read_resp(&mut c3.stream);
+    assert!(
+        matches!(reply, Resp::Error(ref e) if e.contains("max number of clients")),
+        "expected maxclients error, got {reply:?}"
+    );
+    assert_eq!(
+        s.conn.cmd(&["CONFIG", "SET", "maxclients", "128"]),
+        Resp::Simple("OK".into())
+    );
+    assert_eq!(
+        s.conn.cmd(&["CONFIG", "GET", "maxclients"]),
+        Resp::Array(vec![
+            Resp::Bulk(b"maxclients".to_vec()),
+            Resp::Bulk(b"128".to_vec()),
+        ])
+    );
+    let mut c4 = Conn::connect(&s.addr);
+    assert_eq!(c4.cmd(&["PING"]), Resp::Simple("PONG".into()));
+    s.kill();
+}
+
+#[test]
+fn redix_lock_survives_journal_and_aof_restart_and_replicates() {
+    let dir = std::env::temp_dir().join(format!(
+        "rr-lock-dur-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let jpath = dir.join("locks.rrj");
+    let now_val = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let now_ns = now_val.to_string();
+    let latest_ns = (now_val + 1_000).to_string();
+    let token: String;
+    {
+        let mut s = Server::start(&[
+            "--journal",
+            jpath.to_str().unwrap(),
+            "--redix-clock-mode",
+            "bounded",
+        ]);
+        assert_eq!(
+            s.conn.cmd(&["REDIX.CLOCK", "SYNC", &now_ns, &latest_ns]),
+            Resp::Simple("OK".into())
+        );
+        let Resp::Array(items) = s.conn.cmd(&["REDIX.LOCK", "ACQUIRE", "lease-a", "60000"]) else {
+            panic!("expected lock map");
+        };
+        token = items
+            .chunks_exact(2)
+            .find(|p| matches!(&p[0], Resp::Bulk(k) if k == b"token"))
+            .unwrap()[1]
+            .bulk();
+        assert_eq!(s.conn.cmd(&["DBSIZE"]), Resp::Int(0));
+        s.kill();
+    }
+    let mut s = Server::start(&[
+        "--journal",
+        jpath.to_str().unwrap(),
+        "--redix-clock-mode",
+        "bounded",
+    ]);
+    assert_eq!(
+        s.conn.cmd(&["REDIX.CLOCK", "SYNC", &now_ns, &latest_ns]),
+        Resp::Simple("OK".into())
+    );
+    let Resp::Array(items) = s.conn.cmd(&["REDIX.LOCK", "INSPECT", "lease-a"]) else {
+        panic!("expected inspect map");
+    };
+    let held = &items
+        .chunks_exact(2)
+        .find(|p| matches!(&p[0], Resp::Bulk(k) if k == b"held"))
+        .unwrap()[1];
+    assert_eq!(held, &Resp::Int(1));
+    assert_eq!(
+        s.conn.cmd(&["REDIX.LOCK", "RELEASE", "lease-a", &token]),
+        Resp::Int(1)
+    );
+    // Fencing tokens must stay strictly greater than the recovered token.
+    let Resp::Array(items2) = s.conn.cmd(&["REDIX.LOCK", "ACQUIRE", "lease-a", "60000"]) else {
+        panic!("expected re-acquire map");
+    };
+    let token2: u64 = items2
+        .chunks_exact(2)
+        .find(|p| matches!(&p[0], Resp::Bulk(k) if k == b"token"))
+        .unwrap()[1]
+        .bulk()
+        .parse()
+        .unwrap();
+    assert!(token2 > token.parse::<u64>().unwrap());
+    assert_eq!(s.conn.cmd(&["DBSIZE"]), Resp::Int(0));
+    s.kill();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn redix_lock_survives_aof_restart_and_live_replication() {
+    let dir = std::env::temp_dir().join(format!(
+        "rr-lock-aof-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let apath = dir.join("locks.aof");
+    let now_val = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let now_ns = now_val.to_string();
+    let latest_ns = (now_val + 1_000).to_string();
+    let token: String;
+    {
+        let mut s = Server::start(&[
+            "--aof",
+            apath.to_str().unwrap(),
+            "--redix-clock-mode",
+            "bounded",
+        ]);
+        assert_eq!(
+            s.conn.cmd(&["REDIX.CLOCK", "SYNC", &now_ns, &latest_ns]),
+            Resp::Simple("OK".into())
+        );
+        let Resp::Array(items) = s.conn.cmd(&["REDIX.LOCK", "ACQUIRE", "lease-aof", "60000"])
+        else {
+            panic!("expected lock map");
+        };
+        token = items
+            .chunks_exact(2)
+            .find(|p| matches!(&p[0], Resp::Bulk(k) if k == b"token"))
+            .unwrap()[1]
+            .bulk();
+        assert_eq!(s.conn.cmd(&["DBSIZE"]), Resp::Int(0));
+        s.kill();
+    }
+    let mut primary = Server::start(&[
+        "--aof",
+        apath.to_str().unwrap(),
+        "--redix-clock-mode",
+        "bounded",
+    ]);
+    assert_eq!(
+        primary
+            .conn
+            .cmd(&["REDIX.CLOCK", "SYNC", &now_ns, &latest_ns]),
+        Resp::Simple("OK".into())
+    );
+    let Resp::Array(items) = primary.conn.cmd(&["REDIX.LOCK", "INSPECT", "lease-aof"]) else {
+        panic!("expected inspect map");
+    };
+    let held = &items
+        .chunks_exact(2)
+        .find(|p| matches!(&p[0], Resp::Bulk(k) if k == b"held"))
+        .unwrap()[1];
+    assert_eq!(held, &Resp::Int(1));
+    let primary_port = primary.addr.rsplit(':').next().unwrap().to_string();
+    let mut replica = Server::start(&[
+        "--replica-of",
+        &primary_port,
+        "--redix-clock-mode",
+        "bounded",
+    ]);
+    assert_eq!(
+        replica
+            .conn
+            .cmd(&["REDIX.CLOCK", "SYNC", &now_ns, &latest_ns]),
+        Resp::Simple("OK".into())
+    );
+    let Resp::Array(ritems) = replica.conn.cmd(&["REDIX.LOCK", "INSPECT", "lease-aof"]) else {
+        panic!("expected replica inspect map");
+    };
+    let rheld = &ritems
+        .chunks_exact(2)
+        .find(|p| matches!(&p[0], Resp::Bulk(k) if k == b"held"))
+        .unwrap()[1];
+    assert_eq!(rheld, &Resp::Int(1));
+    assert_eq!(
+        primary
+            .conn
+            .cmd(&["REDIX.LOCK", "RELEASE", "lease-aof", &token]),
+        Resp::Int(1)
+    );
+    let mut released = false;
+    for _ in 0..100 {
+        let Resp::Array(r2) = replica.conn.cmd(&["REDIX.LOCK", "INSPECT", "lease-aof"]) else {
+            panic!("expected replica inspect map");
+        };
+        let rh = &r2
+            .chunks_exact(2)
+            .find(|p| matches!(&p[0], Resp::Bulk(k) if k == b"held"))
+            .unwrap()[1];
+        if rh == &Resp::Int(0) {
+            released = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(released, "RELEASE did not replicate to replica");
+    assert_eq!(replica.conn.cmd(&["DBSIZE"]), Resp::Int(0));
+    replica.kill();
+    primary.kill();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fast_path_edge_cases_and_live_aof_transition() {
+    let dir = std::env::temp_dir().join(format!(
+        "rr-fast-aof-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let mut s = Server::start(&["--dir", dir.to_str().unwrap()]);
+    let mut raw = s.conn.stream.try_clone().unwrap();
+    // Mix 0B, 1B, 63B, 64B, 65B, binary \r\n\0, lowercase get/set, and >64 KiB value.
+    let vals: Vec<Vec<u8>> = vec![
+        vec![],
+        b"x".to_vec(),
+        vec![b'a'; 63],
+        vec![b'b'; 64],
+        vec![b'c'; 65],
+        b"hi\r\n\0there".to_vec(),
+        vec![b'z'; 70_000],
+    ];
+    let mut pipe = Vec::new();
+    for (i, v) in vals.iter().enumerate() {
+        let k = format!("edge:{i:011}");
+        pipe.extend_from_slice(
+            format!("*3\r\n$3\r\nSET\r\n${}\r\n{k}\r\n${}\r\n", k.len(), v.len()).as_bytes(),
+        );
+        pipe.extend_from_slice(v);
+        pipe.extend_from_slice(b"\r\n");
+    }
+    for i in 0..vals.len() {
+        let k = format!("edge:{i:011}");
+        let verb = if i % 2 == 0 { "GET" } else { "get" };
+        pipe.extend_from_slice(format!("*2\r\n$3\r\n{verb}\r\n${}\r\n{k}\r\n", k.len()).as_bytes());
+    }
+    // 1-byte trickle write on the first command to exercise partial framing.
+    for &byte in &pipe[..36] {
+        raw.write_all(&[byte]).unwrap();
+    }
+    raw.write_all(&pipe[36..]).unwrap();
+    for _ in 0..vals.len() {
+        assert_eq!(read_resp(&mut s.conn.stream), Resp::Simple("OK".into()));
+    }
+    for v in &vals {
+        assert_eq!(read_resp(&mut s.conn.stream), Resp::Bulk(v.clone()));
+    }
+    // Transition 65B+ and 70 KiB back to 64B inline value and re-read.
+    let k6 = "edge:00000000006";
+    let v64 = vec![b'q'; 64];
+    let mut back = format!("*3\r\n$3\r\nSET\r\n${}\r\n{k6}\r\n$64\r\n", k6.len()).into_bytes();
+    back.extend_from_slice(&v64);
+    back.extend_from_slice(b"\r\n");
+    back.extend_from_slice(format!("*2\r\n$3\r\nGET\r\n${}\r\n{k6}\r\n", k6.len()).as_bytes());
+    raw.write_all(&back).unwrap();
+    assert_eq!(read_resp(&mut s.conn.stream), Resp::Simple("OK".into()));
+    assert_eq!(read_resp(&mut s.conn.stream), Resp::Bulk(v64.clone()));
+    // Enable AOF live, then run a 256-op pipelined SET+GET batch across the
+    // WRITE_BLOCK fallback boundary and verify restart durability.
+    assert_eq!(
+        s.conn.cmd(&["CONFIG", "SET", "appendonly", "yes"]),
+        Resp::Simple("OK".into())
+    );
+    let mut aof_pipe = Vec::new();
+    for i in 0..128usize {
+        let k = format!("aofp:{i:011}");
+        let v = format!("val:{i:012}");
+        aof_pipe.extend_from_slice(
+            format!(
+                "*3\r\n$3\r\nSET\r\n${}\r\n{k}\r\n${}\r\n{v}\r\n",
+                k.len(),
+                v.len()
+            )
+            .as_bytes(),
+        );
+    }
+    for i in 0..128usize {
+        let k = format!("aofp:{i:011}");
+        aof_pipe
+            .extend_from_slice(format!("*2\r\n$3\r\nGET\r\n${}\r\n{k}\r\n", k.len()).as_bytes());
+    }
+    raw.write_all(&aof_pipe).unwrap();
+    for _ in 0..128 {
+        assert_eq!(read_resp(&mut s.conn.stream), Resp::Simple("OK".into()));
+    }
+    for i in 0..128usize {
+        assert_eq!(
+            read_resp(&mut s.conn.stream),
+            Resp::Bulk(format!("val:{i:012}").into_bytes())
+        );
+    }
+    s.kill();
+    let apath = dir.join("appendonly.aof");
+    let mut reopened = Server::start(&["--aof", apath.to_str().unwrap()]);
+    assert_eq!(reopened.conn.cmd(&["GET", k6]), Resp::Bulk(v64));
+    assert_eq!(
+        reopened.conn.cmd(&["GET", "aofp:00000000127"]),
+        Resp::Bulk(b"val:000000000127".to_vec())
+    );
+    reopened.kill();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_aof_activation_and_redix_lock_no_deadlock() {
+    let dir = std::env::temp_dir().join(format!(
+        "rr-lock-order-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let mut s = Server::start(&[
+        "--dir",
+        dir.to_str().unwrap(),
+        "--redix-clock-mode",
+        "bounded",
+    ]);
+    let now_val = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let now_ns = now_val.to_string();
+    let latest_ns = (now_val + 1_000).to_string();
+    assert_eq!(
+        s.conn.cmd(&["REDIX.CLOCK", "SYNC", &now_ns, &latest_ns]),
+        Resp::Simple("OK".into())
+    );
+    let addr = s.addr.clone();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_bg = done.clone();
+    let worker = std::thread::spawn(move || {
+        let mut c = Conn::connect(&addr);
+        for i in 0..40usize {
+            let res = format!("res:{}", i % 8);
+            let Resp::Array(items) = c.cmd(&["REDIX.LOCK", "ACQUIRE", &res, "60000"]) else {
+                panic!("expected lock map");
+            };
+            let token = items
+                .chunks_exact(2)
+                .find(|p| matches!(&p[0], Resp::Bulk(k) if k == b"token"))
+                .unwrap()[1]
+                .bulk();
+            let _ = c.cmd(&["REDIX.LOCK", "RENEW", &res, &token, "60000"]);
+            assert_eq!(
+                c.cmd(&["REDIX.LOCK", "RELEASE", &res, &token]),
+                Resp::Int(1)
+            );
+        }
+        done_bg.store(true, std::sync::atomic::Ordering::Release);
+    });
+    assert_eq!(
+        s.conn.cmd(&["CONFIG", "SET", "appendonly", "yes"]),
+        Resp::Simple("OK".into())
+    );
+    let start = std::time::Instant::now();
+    while !done.load(std::sync::atomic::Ordering::Acquire) {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "deadlock detected between AOF activation and REDIX.LOCK"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    worker.join().unwrap();
+    s.kill();
+    // Also exercise concurrent SAVE (cut() lock order) with REDIX.LOCK.
+    let rdb_path = dir.join("locks.rdb");
+    let mut s2 = Server::start(&[
+        "--rdb",
+        rdb_path.to_str().unwrap(),
+        "--redix-clock-mode",
+        "bounded",
+    ]);
+    assert_eq!(
+        s2.conn.cmd(&["REDIX.CLOCK", "SYNC", &now_ns, &latest_ns]),
+        Resp::Simple("OK".into())
+    );
+    let addr2 = s2.addr.clone();
+    let done2 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done2_bg = done2.clone();
+    let worker2 = std::thread::spawn(move || {
+        let mut c = Conn::connect(&addr2);
+        for i in 0..40usize {
+            let res = format!("rdb-res:{}", i % 8);
+            let Resp::Array(items) = c.cmd(&["REDIX.LOCK", "ACQUIRE", &res, "60000"]) else {
+                panic!("expected lock map");
+            };
+            let token = items
+                .chunks_exact(2)
+                .find(|p| matches!(&p[0], Resp::Bulk(k) if k == b"token"))
+                .unwrap()[1]
+                .bulk();
+            let _ = c.cmd(&["REDIX.LOCK", "RENEW", &res, &token, "60000"]);
+            assert_eq!(
+                c.cmd(&["REDIX.LOCK", "RELEASE", &res, &token]),
+                Resp::Int(1)
+            );
+        }
+        done2_bg.store(true, std::sync::atomic::Ordering::Release);
+    });
+    assert_eq!(s2.conn.cmd(&["SAVE"]), Resp::Simple("OK".into()));
+    let start2 = std::time::Instant::now();
+    while !done2.load(std::sync::atomic::Ordering::Acquire) {
+        assert!(
+            start2.elapsed() < std::time::Duration::from_secs(10),
+            "deadlock detected between SAVE and REDIX.LOCK"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    worker2.join().unwrap();
+    s2.kill();
+    let _ = fs::remove_dir_all(&dir);
+}

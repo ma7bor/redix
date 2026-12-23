@@ -50,34 +50,47 @@ impl ScriptHub {
         hash
     }
     pub fn get(&self, hash: &str) -> Option<Vec<u8>> {
-        self.scripts.lock().unwrap().get(hash).cloned()
+        self.scripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(hash)
+            .cloned()
     }
     pub fn exists(&self, hashes: &[Vec<u8>]) -> Vec<bool> {
-        let st = self.scripts.lock().unwrap();
+        let st = self.scripts.lock().unwrap_or_else(|e| e.into_inner());
         hashes
             .iter()
             .map(|h| st.contains_key(&String::from_utf8_lossy(h).to_ascii_lowercase()))
             .collect()
     }
     pub fn flush(&self) {
-        self.scripts.lock().unwrap().clear();
+        self.scripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
     pub fn begin(&self) -> (u64, Arc<AtomicBool>, Arc<AtomicBool>) {
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let kill = Arc::new(AtomicBool::new(false));
         let wrote = Arc::new(AtomicBool::new(false));
-        self.active.lock().unwrap().push(Active {
-            id,
-            kill: kill.clone(),
-            wrote: wrote.clone(),
-        });
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Active {
+                id,
+                kill: kill.clone(),
+                wrote: wrote.clone(),
+            });
         (id, kill, wrote)
     }
     pub fn end(&self, id: u64) {
-        self.active.lock().unwrap().retain(|a| a.id != id);
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|a| a.id != id);
     }
     pub fn kill(&self) -> Reply {
-        let active = self.active.lock().unwrap();
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if active.is_empty() {
             return Reply::err("NOTBUSY No scripts in execution right now.");
         }
@@ -92,7 +105,11 @@ impl ScriptHub {
         Reply::Status("OK")
     }
     pub fn is_busy(&self) -> bool {
-        !self.active.lock().unwrap().is_empty()
+        !self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     pub fn load_library(&self, code: &[u8], replace: bool) -> Result<String, Reply> {
@@ -106,7 +123,7 @@ impl ScriptHub {
     ) -> Result<String, Reply> {
         let meta: LibraryMeta = rr_scripting::validate_library_with(code, version)
             .map_err(|m| Reply::Error(format!("ERR {m}")))?;
-        let mut st = self.functions.lock().unwrap();
+        let mut st = self.functions.lock().unwrap_or_else(|e| e.into_inner());
         if st.libs.contains_key(&meta.name) && !replace {
             return Err(Reply::Error(format!(
                 "ERR Library '{}' already exists",
@@ -133,7 +150,7 @@ impl ScriptHub {
         Ok(meta.name)
     }
     pub fn delete_library(&self, name: &str) -> Result<(), Reply> {
-        let mut st = self.functions.lock().unwrap();
+        let mut st = self.functions.lock().unwrap_or_else(|e| e.into_inner());
         if st.libs.remove(name).is_some() {
             Ok(())
         } else {
@@ -141,10 +158,14 @@ impl ScriptHub {
         }
     }
     pub fn flush_libraries(&self) {
-        self.functions.lock().unwrap().libs.clear();
+        self.functions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .libs
+            .clear();
     }
     pub fn function_code(&self, name: &str) -> Option<(Vec<u8>, Vec<String>)> {
-        let st = self.functions.lock().unwrap();
+        let st = self.functions.lock().unwrap_or_else(|e| e.into_inner());
         st.find_function(name)
             .map(|(lib, f)| (lib.code.clone(), f.flags.clone()))
     }
@@ -169,7 +190,7 @@ impl ScriptHub {
         self.load_library_compat(code, replace, version).map(|_| ())
     }
     pub fn function_list(&self, pattern: Option<&[u8]>, withcode: bool) -> Reply {
-        let st = self.functions.lock().unwrap();
+        let st = self.functions.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = vec![];
         for lib in st.libs.values() {
             if let Some(p) = pattern
@@ -212,10 +233,10 @@ impl ScriptHub {
         Reply::Array(out)
     }
     pub fn function_stats(&self) -> Reply {
-        let st = self.functions.lock().unwrap();
+        let st = self.functions.lock().unwrap_or_else(|e| e.into_inner());
         let libraries = st.libs.len();
         let functions: usize = st.libs.values().map(|l| l.functions.len()).sum();
-        let active = self.active.lock().unwrap().len();
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner()).len();
         Reply::Map(vec![
             Reply::bulk("running_script"),
             if active > 0 {
@@ -236,7 +257,7 @@ impl ScriptHub {
         ])
     }
     pub fn functions_count(&self) -> i64 {
-        let st = self.functions.lock().unwrap();
+        let st = self.functions.lock().unwrap_or_else(|e| e.into_inner());
         st.libs.values().map(|l| l.functions.len() as i64).sum()
     }
     pub fn function_dump(&self) -> Vec<u8> {
@@ -267,7 +288,7 @@ impl ScriptHub {
                 .map_err(|m| Reply::Error(format!("ERR {m}")))?;
             parsed.push((code.clone(), meta));
         }
-        let mut st = self.functions.lock().unwrap();
+        let mut st = self.functions.lock().unwrap_or_else(|e| e.into_inner());
         if policy == "flush" {
             st.libs.clear();
         } else if policy == "replace" {

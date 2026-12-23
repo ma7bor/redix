@@ -1,21 +1,24 @@
 use rr_kernel::{Args, Reply};
-use rr_resp::{Protocol, SmallFrame, read, write};
+use rr_resp::{Protocol, SmallFrame, write};
 mod tls;
-#[cfg(test)]
-use std::time::Duration;
 use std::{
-    io::{self, BufReader, Read, Write},
+    io::{self, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     thread,
 };
-pub use tls::{listen_tls, server_config};
+pub use tls::{listen_tls, listen_tls_with_limit, server_config};
+
+pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
+
 #[derive(Clone)]
 pub struct Outbound {
-    writer: Arc<Mutex<TcpStream>>,
+    stream: Arc<TcpStream>,
+    push_lock: Arc<Mutex<()>>,
+    push_used: Arc<AtomicBool>,
     proto: Arc<AtomicU8>,
 }
 impl Outbound {
@@ -26,20 +29,26 @@ impl Outbound {
             Protocol::Resp2
         }
     }
+    /// Mark this writer as concurrently reachable by Pub/Sub or async pushers
+    /// before exposing it to another thread. While unmarked, `flushes` runs
+    /// completely lock-free on the connection thread.
+    pub fn mark_shared(&self) {
+        self.push_used.store(true, Ordering::Release);
+    }
     pub fn shutdown(&self) {
-        if let Ok(out) = self.writer.lock() {
-            let _ = out.shutdown(Shutdown::Both);
-        }
+        let _ = self.stream.shutdown(Shutdown::Both);
     }
     pub fn send(&self, reply: Reply) {
+        self.push_used.store(true, Ordering::Release);
         let p = self.proto();
         let mut buf = Vec::with_capacity(64);
         let encoded = write(&mut buf, p, &reply).is_ok();
-        if encoded && let Ok(mut out) = self.writer.lock() {
-            if out.write_all(&buf).is_ok() {
+        if encoded {
+            let _guard = self.push_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if (&*self.stream).write_all(&buf).is_ok() {
                 return;
             }
-            let _ = out.shutdown(Shutdown::Both);
+            let _ = self.stream.shutdown(Shutdown::Both);
         }
     }
 }
@@ -75,18 +84,22 @@ pub trait Client {
     }
 }
 type SharedBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+const MAX_RETAINED_BUF: usize = 256 * 1024;
+const MID_CHUNK_FLUSH_BYTES: usize = 1024 * 1024;
 /// Per-connection reply buffer. Small replies accumulate contiguously in
 /// `bytes`; large values are recorded as shared slices and drained with
 /// vectored socket writes without copying them into `bytes`.
 pub struct Output {
     bytes: Vec<u8>,
-    shared: Vec<(usize, SharedBytes)>,
+    shared: Vec<(usize, Option<SharedBytes>)>,
+    shared_bytes: usize,
 }
 impl Output {
     pub fn new(capacity: usize) -> Self {
         Self {
             bytes: Vec::with_capacity(capacity),
             shared: Vec::new(),
+            shared_bytes: 0,
         }
     }
     pub fn bytes_mut(&mut self) -> &mut Vec<u8> {
@@ -94,7 +107,13 @@ impl Output {
     }
     pub fn push_shared(&mut self, bytes: SharedBytes) {
         let pos = self.bytes.len();
-        self.shared.push((pos, bytes));
+        self.shared_bytes = self
+            .shared_bytes
+            .saturating_add(bytes.as_ref().as_ref().len());
+        self.shared.push((pos, Some(bytes)));
+    }
+    pub fn buffered_bytes(&self) -> usize {
+        self.bytes.len().saturating_add(self.shared_bytes)
     }
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty() && self.shared.is_empty()
@@ -102,6 +121,13 @@ impl Output {
     fn clear(&mut self) {
         self.bytes.clear();
         self.shared.clear();
+        self.shared_bytes = 0;
+        if self.bytes.capacity() > MAX_RETAINED_BUF {
+            self.bytes = Vec::with_capacity(64 * 1024);
+        }
+        if self.shared.capacity() > 64 {
+            self.shared = Vec::new();
+        }
     }
 }
 impl Write for Output {
@@ -113,26 +139,64 @@ impl Write for Output {
         Ok(())
     }
 }
-fn write_pieces(out: &mut TcpStream, pieces: &[&[u8]]) -> io::Result<()> {
-    let mut idx = 0usize;
-    let mut offset = 0usize;
-    while idx < pieces.len() {
-        let remaining = pieces[idx].len() - offset;
-        if remaining == 0 {
-            idx += 1;
-            offset = 0;
-            continue;
-        }
-        let mut slices = [io::IoSlice::new(&[]); 32];
-        let end = (idx + 32).min(pieces.len());
-        let mut n = 0usize;
-        slices[n] = io::IoSlice::new(&pieces[idx][offset..]);
-        n += 1;
-        for piece in &pieces[idx + 1..end] {
-            slices[n] = io::IoSlice::new(piece);
-            n += 1;
-        }
-        let written = out.write_vectored(&slices[..n])?;
+#[cold]
+#[inline(never)]
+fn write_vectored_drain(mut out: &TcpStream, data: &mut Output) -> io::Result<()> {
+    let mut bytes_cursor = 0usize;
+    let mut shared_idx = 0usize;
+    let mut shared_off = 0usize;
+    let mut in_shared = false;
+    loop {
+        let mut meta = [(0usize, false, 0usize); 32]; // (len, is_shared, shared_index)
+        let mut count = 0usize;
+        let written = {
+            let mut slices = [io::IoSlice::new(&[]); 32];
+            let mut bcur = bytes_cursor;
+            let mut sidx = shared_idx;
+            let mut soff = shared_off;
+            let mut ish = in_shared;
+            while count < 32 {
+                if sidx < data.shared.len() {
+                    let (pos, opt) = &data.shared[sidx];
+                    if !ish && bcur < *pos {
+                        let s = &data.bytes[bcur..*pos];
+                        slices[count] = io::IoSlice::new(s);
+                        meta[count] = (s.len(), false, sidx);
+                        count += 1;
+                        bcur = *pos;
+                        continue;
+                    }
+                    if let Some(shared) = opt {
+                        let all = shared.as_ref().as_ref();
+                        if soff < all.len() {
+                            let s = &all[soff..];
+                            slices[count] = io::IoSlice::new(s);
+                            meta[count] = (s.len(), true, sidx);
+                            count += 1;
+                        }
+                    }
+                    sidx += 1;
+                    soff = 0;
+                    ish = false;
+                } else if bcur < data.bytes.len() {
+                    let s = &data.bytes[bcur..];
+                    slices[count] = io::IoSlice::new(s);
+                    meta[count] = (s.len(), false, sidx);
+                    count += 1;
+                    bcur = data.bytes.len();
+                } else {
+                    break;
+                }
+            }
+            if count == 0 {
+                break;
+            }
+            match out.write_vectored(&slices[..count]) {
+                Ok(w) => w,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        };
         if written == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
@@ -140,109 +204,68 @@ fn write_pieces(out: &mut TcpStream, pieces: &[&[u8]]) -> io::Result<()> {
             ));
         }
         let mut left = written;
-        while left > 0 {
-            let available = pieces[idx].len() - offset;
-            if left < available {
-                offset += left;
-                left = 0;
-            } else {
-                left -= available;
-                idx += 1;
-                offset = 0;
-                if idx >= pieces.len() {
-                    break;
+        for &(seg_len, is_shared, idx) in &meta[..count] {
+            if left < seg_len {
+                if is_shared {
+                    shared_idx = idx;
+                    shared_off += left;
+                    in_shared = true;
+                } else {
+                    bytes_cursor += left;
+                    shared_idx = idx;
+                    shared_off = 0;
+                    in_shared = false;
                 }
+                break;
+            }
+            left -= seg_len;
+            if is_shared {
+                // All bytes of this shared payload have been accepted by the socket;
+                // release its Arc immediately before writing subsequent batches.
+                data.shared[idx].1 = None;
+                shared_idx = idx + 1;
+                shared_off = 0;
+                in_shared = false;
+            } else {
+                bytes_cursor += seg_len;
+                shared_idx = idx;
+                shared_off = 0;
+                in_shared = idx < data.shared.len();
             }
         }
     }
     Ok(())
 }
-fn write_vectored_all(out: &mut TcpStream, data: &Output) -> io::Result<()> {
-    if data.shared.len() <= 16 {
-        let empty: &[u8] = &[];
-        let mut pieces = [empty; 33];
-        let mut n = 0usize;
-        let mut cursor = 0usize;
-        for (pos, shared) in &data.shared {
-            if *pos > cursor {
-                pieces[n] = &data.bytes[cursor..*pos];
-                n += 1;
-            }
-            pieces[n] = shared.as_ref().as_ref();
-            n += 1;
-            cursor = *pos;
-        }
-        if cursor < data.bytes.len() {
-            pieces[n] = &data.bytes[cursor..];
-            n += 1;
-        }
-        return write_pieces(out, &pieces[..n]);
-    }
-    let mut pieces: Vec<&[u8]> = Vec::with_capacity(data.shared.len() * 2 + 1);
-    let mut cursor = 0usize;
-    for (pos, shared) in &data.shared {
-        if *pos > cursor {
-            pieces.push(&data.bytes[cursor..*pos]);
-        }
-        pieces.push(shared.as_ref().as_ref());
-        cursor = *pos;
-    }
-    if cursor < data.bytes.len() {
-        pieces.push(&data.bytes[cursor..]);
-    }
-    write_pieces(out, &pieces)
-}
-
-pub(crate) struct TlsPrefixed<'a> {
-    pending: Vec<u8>,
-    pos: usize,
-    stream: &'a mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
-}
-impl Read for TlsPrefixed<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.pos < self.pending.len() {
-            let n = (self.pending.len() - self.pos).min(buf.len());
-            buf[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
-            self.pos += n;
-            return Ok(n);
-        }
-        self.stream.read(buf)
-    }
-}
-pub(crate) fn read_command_tls(
-    stream: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
-    pending: &mut Vec<u8>,
-) -> io::Result<Option<Args>> {
-    let old = std::mem::take(pending);
-    let mut prefixed = TlsPrefixed {
-        pending: old,
-        pos: 0,
-        stream,
-    };
-    let mut br = BufReader::with_capacity(16 * 1024, &mut prefixed);
-    let res = read(&mut br);
-    let leftover = br.buffer().to_vec();
-    drop(br);
-    let mut rest = leftover;
-    if prefixed.pos < prefixed.pending.len() {
-        rest.extend_from_slice(&prefixed.pending[prefixed.pos..]);
-    }
-    *pending = rest;
-    res
-}
-fn flushes(writer: &Arc<Mutex<TcpStream>>, data: &mut Output) -> io::Result<()> {
-    if data.is_empty() {
-        return Ok(());
-    }
-    let mut out = writer.lock().unwrap();
+#[inline(never)]
+fn flushes_locked(outbound: &Outbound, data: &mut Output) -> io::Result<()> {
+    let _guard = outbound.push_lock.lock().unwrap_or_else(|e| e.into_inner());
     let result = if data.shared.is_empty() {
-        out.write_all(&data.bytes)
+        (&*outbound.stream).write_all(&data.bytes)
     } else {
-        write_vectored_all(&mut out, data)
+        write_vectored_drain(&outbound.stream, data)
     };
     data.clear();
     if result.is_err() {
-        let _ = out.shutdown(Shutdown::Both);
+        let _ = outbound.stream.shutdown(Shutdown::Both);
+    }
+    result
+}
+#[inline(always)]
+fn flushes(outbound: &Outbound, data: &mut Output) -> io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    if outbound.push_used.load(Ordering::Acquire) {
+        return flushes_locked(outbound, data);
+    }
+    let result = if data.shared.is_empty() {
+        (&*outbound.stream).write_all(&data.bytes)
+    } else {
+        write_vectored_drain(&outbound.stream, data)
+    };
+    data.clear();
+    if result.is_err() {
+        let _ = outbound.stream.shutdown(Shutdown::Both);
     }
     result
 }
@@ -325,16 +348,24 @@ fn process_chunk<C: Client>(
     p: &mut Protocol,
     output: &mut Output,
     proto: &AtomicU8,
-    socket: &TcpStream,
+    outbound: &Outbound,
 ) -> io::Result<(Step, usize)> {
     let mut cursor = 0usize;
     while cursor < chunk.len() {
         if let Some(next) = client.fast_requests(chunk, cursor, p, output)? {
             cursor = next;
+            if output.buffered_bytes() >= MID_CHUNK_FLUSH_BYTES {
+                flushes(outbound, output)?;
+            }
             continue;
         }
-        match process_slow_frame(chunk, cursor, client, p, output, proto, socket)? {
-            FrameAction::Next(next) => cursor = next,
+        match process_slow_frame(chunk, cursor, client, p, output, proto, &outbound.stream)? {
+            FrameAction::Next(next) => {
+                cursor = next;
+                if output.buffered_bytes() >= MID_CHUNK_FLUSH_BYTES {
+                    flushes(outbound, output)?;
+                }
+            }
             FrameAction::Break => break,
             FrameAction::Return(step, at) => return Ok((step, at)),
         }
@@ -342,23 +373,27 @@ fn process_chunk<C: Client>(
     Ok((Step::Continue, cursor))
 }
 
-fn serve(mut socket: TcpStream, mut client: impl Client) -> io::Result<()> {
+fn serve(socket: TcpStream, mut client: impl Client) -> io::Result<()> {
     socket.set_nodelay(true)?;
-    let writer_socket = socket.try_clone()?;
+    let stream = Arc::new(socket);
     let proto = Arc::new(AtomicU8::new(2));
-    let writer = Arc::new(Mutex::new(writer_socket));
+    let push_lock = Arc::new(Mutex::new(()));
+    let push_used = Arc::new(AtomicBool::new(false));
     let outbound = Outbound {
-        writer: writer.clone(),
+        stream: stream.clone(),
+        push_lock,
+        push_used,
         proto: proto.clone(),
     };
     client.attach(outbound.clone());
-    let mut input = Vec::with_capacity(64 * 1024);
+    const MAX_BUF: usize = 64 * 1024 * 1024;
+    let mut input: Vec<u8> = Vec::new();
     let mut output = Output::new(64 * 1024);
-    let mut scratch = [0u8; 64 * 1024];
+    let mut scratch = [0u8; 32 * 1024];
     let mut p = Protocol::Resp2;
     let result = (|| -> io::Result<()> {
         loop {
-            let n = socket.read(&mut scratch)?;
+            let n = (&*stream).read(&mut scratch)?;
             if n == 0 {
                 break;
             }
@@ -369,32 +404,29 @@ fn serve(mut socket: TcpStream, mut client: impl Client) -> io::Result<()> {
                     &mut p,
                     &mut output,
                     &proto,
-                    &socket,
+                    &outbound,
                 )?;
                 if matches!(step, Step::Continue) && cursor < n {
                     input.extend_from_slice(&scratch[cursor..n]);
                 }
                 step
             } else {
-                if input.len().saturating_add(n) > 64 * 1024 * 1024 {
+                if input.len().saturating_add(n) > MAX_BUF {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "pipeline buffer limit",
                     ));
                 }
                 input.extend_from_slice(&scratch[..n]);
-                let (step, cursor) = process_chunk(
-                    &input[..],
-                    &mut client,
-                    &mut p,
-                    &mut output,
-                    &proto,
-                    &socket,
-                )?;
+                let (step, cursor) =
+                    process_chunk(&input, &mut client, &mut p, &mut output, &proto, &outbound)?;
                 if matches!(step, Step::Continue) {
                     if cursor == input.len() {
                         input.clear();
-                    } else {
+                        if input.capacity() > MAX_RETAINED_BUF {
+                            input = Vec::new();
+                        }
+                    } else if cursor > 0 {
                         input.drain(..cursor);
                     }
                 }
@@ -403,37 +435,56 @@ fn serve(mut socket: TcpStream, mut client: impl Client) -> io::Result<()> {
             match step {
                 Step::ProtocolError => {
                     let _ = write(&mut output, p, &Reply::err("ERR Protocol error"));
-                    let _ = flushes(&writer, &mut output);
+                    let _ = flushes(&outbound, &mut output);
                     input.clear();
-                    let _ = socket.shutdown(Shutdown::Both);
+                    let _ = stream.shutdown(Shutdown::Both);
                     return Ok(());
                 }
                 Step::End => {
-                    flushes(&writer, &mut output)?;
+                    flushes(&outbound, &mut output)?;
                     break;
                 }
-                Step::Continue => flushes(&writer, &mut output)?,
+                Step::Continue => flushes(&outbound, &mut output)?,
             }
         }
         Ok(())
     })();
     drop(outbound);
     drop(client);
-    let _ = socket.shutdown(Shutdown::Both);
+    let _ = stream.shutdown(Shutdown::Both);
     result
+}
+struct LiveGuard(Arc<AtomicUsize>);
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 pub fn listen<C: Client + Send + 'static>(
     listener: TcpListener,
     factory: impl Fn(u64) -> C,
 ) -> io::Result<()> {
-    let live = Arc::new(());
+    listen_with_limit(
+        listener,
+        Arc::new(AtomicUsize::new(DEFAULT_MAX_CLIENTS)),
+        factory,
+    )
+}
+pub fn listen_with_limit<C: Client + Send + 'static>(
+    listener: TcpListener,
+    max_clients: Arc<AtomicUsize>,
+    factory: impl Fn(u64) -> C,
+) -> io::Result<()> {
+    let live = Arc::new(AtomicUsize::new(0));
     for (id, entry) in listener.incoming().enumerate() {
         let mut socket = entry?;
-        if Arc::strong_count(&live) > 256 {
+        let current = live.load(Ordering::Acquire);
+        if current >= max_clients.load(Ordering::Acquire) {
             let _ = socket.write_all(b"-ERR max number of clients reached\r\n");
             continue;
         }
-        let guard = live.clone();
+        live.fetch_add(1, Ordering::Release);
+        let guard = LiveGuard(live.clone());
         let c = factory(id as u64 + 1);
         thread::Builder::new()
             .name(format!("client-{id}"))
@@ -448,26 +499,38 @@ pub fn listen<C: Client + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Read, net::TcpListener};
+    use std::{io::Read, net::TcpListener, time::Duration};
 
     #[test]
-    fn output_vectored_flush_preserves_owned_and_shared_order() {
+    fn output_vectored_drain_releases_shared_arcs_and_retires_oversized_capacity() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut client = TcpStream::connect(addr).unwrap();
+        let client = TcpStream::connect(addr).unwrap();
         let (mut server, _) = listener.accept().unwrap();
+        let mid = Arc::new(b"middle".to_vec());
+        let tail = Arc::new(b"tail".to_vec());
         let mut out = Output::new(64);
         out.write_all(b"one:").unwrap();
-        out.push_shared(Arc::new(b"middle".to_vec()));
+        out.push_shared(mid.clone());
         out.bytes_mut().extend_from_slice(b":");
-        out.push_shared(Arc::new(b"tail".to_vec()));
+        out.push_shared(tail.clone());
         out.bytes_mut().extend_from_slice(b":end");
         assert!(!out.is_empty());
-        write_vectored_all(&mut client, &out).unwrap();
+        assert_eq!(out.buffered_bytes(), 19);
+        assert_eq!(Arc::strong_count(&mid), 2);
+        assert_eq!(Arc::strong_count(&tail), 2);
+        write_vectored_drain(&client, &mut out).unwrap();
+        // Completed shared payloads are released progressively before clear().
+        assert_eq!(Arc::strong_count(&mid), 1);
+        assert_eq!(Arc::strong_count(&tail), 1);
         client.shutdown(Shutdown::Both).unwrap();
         drop(client);
+        out.bytes_mut().reserve(MAX_RETAINED_BUF + 1024);
+        assert!(out.bytes_mut().capacity() > MAX_RETAINED_BUF);
         out.clear();
         assert!(out.is_empty());
+        assert_eq!(out.buffered_bytes(), 0);
+        assert!(out.bytes_mut().capacity() <= 64 * 1024);
         let mut got = Vec::new();
         server
             .set_read_timeout(Some(Duration::from_secs(5)))

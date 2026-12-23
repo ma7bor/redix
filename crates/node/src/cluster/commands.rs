@@ -521,7 +521,7 @@ impl Cluster {
         };
         self.mark_dirty();
         self.save_config();
-        self.replica.store(true, Ordering::Release);
+        self.engine.set_replica(true);
         *self.master_addr.lock().unwrap() = Some((target.ip.clone(), target.port));
         let engine = self.engine.clone();
         let host = target.ip.clone();
@@ -570,7 +570,7 @@ impl Cluster {
             );
         }
         self.engine.stop_replication();
-        self.replica.store(false, Ordering::Release);
+        self.engine.set_replica(false);
         *self.master_addr.lock().unwrap() = None;
         if was_slave {
             let mut conn = self.engine.connect(0);

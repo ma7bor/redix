@@ -135,7 +135,7 @@ impl Acl {
             ))
         })?;
         let users = Self::parse_file(&text)?;
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.users = users;
         drop(st);
         self.bump_generation();
@@ -143,7 +143,7 @@ impl Acl {
     }
     pub(crate) fn save_path(&self, path: &Path) -> Result<(), Reply> {
         let body = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut out = String::new();
             for u in st.users.values() {
                 out.push_str(&u.list_line());

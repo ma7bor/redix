@@ -149,6 +149,7 @@ impl Drop for SentinelClient {
 }
 impl rr_transport::Client for SentinelClient {
     fn attach(&mut self, outbound: Outbound) {
+        outbound.mark_shared();
         self.sink = Some(Arc::new(Sink(outbound)));
     }
     fn request(&mut self, args: Args, p: &mut Protocol) -> (Reply, bool) {

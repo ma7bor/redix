@@ -2,7 +2,7 @@ use super::*;
 
 impl Client {
     pub(super) fn sync_acl_subs(&self) {
-        let mut st = self.acl_state.lock().unwrap();
+        let mut st = self.acl_state.lock().unwrap_or_else(|e| e.into_inner());
         st.channels = self.channels.union(&self.shard_channels).cloned().collect();
         st.patterns = self.patterns.clone();
         if st.channels.is_empty() && st.patterns.is_empty() {
@@ -10,7 +10,7 @@ impl Client {
         }
     }
     fn note_acl_sub(&self) {
-        let mut st = self.acl_state.lock().unwrap();
+        let mut st = self.acl_state.lock().unwrap_or_else(|e| e.into_inner());
         st.provenance.insert(self.user.clone());
         st.channels = self.channels.union(&self.shard_channels).cloned().collect();
         st.patterns = self.patterns.clone();
@@ -55,6 +55,8 @@ impl Client {
                 let Some(sink) = self.sink.clone() else {
                     return Some(Reply::err("ERR pubsub unavailable"));
                 };
+                sink.mark_shared();
+                let sink: Arc<dyn PushSink> = sink;
                 let mut replies = vec![];
                 let is_pattern = name == "PSUBSCRIBE";
                 for item in &args[1..] {

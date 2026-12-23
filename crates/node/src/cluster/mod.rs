@@ -82,6 +82,7 @@ pub struct Cluster {
     pub require_full_coverage: bool,
     pub allow_reads_when_down: bool,
     pub replica_no_failover: bool,
+    #[allow(dead_code)]
     pub replica: Arc<AtomicBool>,
     pub master_addr: Arc<Mutex<Option<(String, u16)>>>,
     pub config_file: std::path::PathBuf,

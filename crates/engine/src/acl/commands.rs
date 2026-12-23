@@ -503,7 +503,11 @@ pub fn subcommand_status(base: &str, sub: &str) -> Option<bool> {
 }
 pub(crate) fn known_command(cmd: &str) -> bool {
     let base = cmd.split('|').next().unwrap_or(cmd);
-    ALL_COMMANDS.contains(&base) || dynamic_commands().lock().unwrap().contains(base)
+    ALL_COMMANDS.contains(&base)
+        || dynamic_commands()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(base)
 }
 pub fn register_dynamic_command(cmd: &str) {
     dynamic_commands()

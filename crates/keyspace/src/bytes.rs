@@ -2,7 +2,6 @@
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{SeqAccess, Visitor},
-    ser::SerializeSeq,
 };
 use std::{
     borrow::Borrow,
@@ -19,6 +18,8 @@ pub enum SmallBytes {
     Inline { len: u8, data: [u8; INLINE] },
     Heap(Vec<u8>),
 }
+
+const _: () = assert!(std::mem::size_of::<SmallBytes>() == 72);
 
 impl Default for SmallBytes {
     #[inline]
@@ -191,11 +192,8 @@ impl SmallBytes {
         if value.len() <= INLINE
             && let Self::Inline { len, data } = self
         {
-            if value.len() == 64 {
-                data[0..16].copy_from_slice(&value[0..16]);
-                data[16..32].copy_from_slice(&value[16..32]);
-                data[32..48].copy_from_slice(&value[32..48]);
-                data[48..64].copy_from_slice(&value[48..64]);
+            if value.len() == INLINE {
+                data.copy_from_slice(value);
             } else {
                 data[..value.len()].copy_from_slice(value);
             }
@@ -318,6 +316,8 @@ impl From<&str> for SmallBytes {
 impl Extend<u8> for SmallBytes {
     #[inline]
     fn extend<T: IntoIterator<Item = u8>>(&mut self, iter: T) {
+        let iter = iter.into_iter();
+        self.reserve(iter.size_hint().0);
         for byte in iter {
             self.push(byte);
         }
@@ -326,6 +326,8 @@ impl Extend<u8> for SmallBytes {
 impl<'a> Extend<&'a u8> for SmallBytes {
     #[inline]
     fn extend<T: IntoIterator<Item = &'a u8>>(&mut self, iter: T) {
+        let iter = iter.into_iter();
+        self.reserve(iter.size_hint().0);
         for &byte in iter {
             self.push(byte);
         }
@@ -375,12 +377,7 @@ impl fmt::Debug for SmallBytes {
 }
 impl Serialize for SmallBytes {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let bytes = self.as_slice();
-        let mut seq = serializer.serialize_seq(Some(bytes.len()))?;
-        for &byte in bytes {
-            seq.serialize_element(&byte)?;
-        }
-        seq.end()
+        serializer.serialize_bytes(self.as_slice())
     }
 }
 struct SmallBytesVisitor;
@@ -405,6 +402,6 @@ impl<'de> Visitor<'de> for SmallBytesVisitor {
 }
 impl<'de> Deserialize<'de> for SmallBytes {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_seq(SmallBytesVisitor)
+        deserializer.deserialize_bytes(SmallBytesVisitor)
     }
 }

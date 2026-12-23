@@ -53,7 +53,7 @@ impl PubSub {
             .insert(client, sink.clone());
     }
     pub fn unsubscribe(&self, client: u64, channel: &[u8]) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(m) = st.channels.get_mut(channel) {
             m.remove(&client);
             if m.is_empty() {
@@ -71,7 +71,7 @@ impl PubSub {
             .insert(client, sink.clone());
     }
     pub fn punsubscribe(&self, client: u64, pattern: &[u8]) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(m) = st.patterns.get_mut(pattern) {
             m.remove(&client);
             if m.is_empty() {
@@ -80,7 +80,7 @@ impl PubSub {
         }
     }
     pub fn disconnect(&self, client: u64) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.channels.retain(|_, m| {
             m.remove(&client);
             !m.is_empty()
@@ -100,7 +100,7 @@ impl PubSub {
         let mut deliveries = vec![];
         let mut count = 0i64;
         {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(subs) = st.channels.get(channel) {
                 for sink in subs.values() {
                     deliveries.push((
@@ -137,7 +137,7 @@ impl PubSub {
         count
     }
     pub fn channels(&self, pattern: Option<&[u8]>) -> Vec<Vec<u8>> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<Vec<u8>> = st
             .channels
             .keys()
@@ -148,13 +148,17 @@ impl PubSub {
         out
     }
     pub fn numsub(&self, channels: &[Vec<u8>]) -> Vec<(Vec<u8>, usize)> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         channels
             .iter()
             .map(|c| (c.clone(), st.channels.get(c).map_or(0, BTreeMap::len)))
             .collect()
     }
     pub fn numpat(&self) -> usize {
-        self.state.lock().unwrap().patterns.len()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .patterns
+            .len()
     }
 }

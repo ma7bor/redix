@@ -275,11 +275,33 @@ impl Journal {
         })
     }
     pub fn submit<T: Serialize>(&self, value: &T) -> io::Result<Submission> {
-        if bincode::serialized_size(value).map_err(|_| invalid())? > LIMIT as u64 {
-            return Err(invalid());
+        struct LimitedWriter {
+            buf: Vec<u8>,
+            limit: usize,
         }
-        let data = bincode::serialize(value).map_err(|_| invalid())?;
-        self.submit_raw(data)
+        impl Write for LimitedWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if self
+                    .buf
+                    .len()
+                    .checked_add(data.len())
+                    .is_none_or(|n| n > self.limit)
+                {
+                    return Err(invalid());
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = LimitedWriter {
+            buf: Vec::new(),
+            limit: LIMIT,
+        };
+        bincode::serialize_into(&mut writer, value).map_err(|_| invalid())?;
+        self.submit_raw(writer.buf)
     }
     pub fn submit_raw(&self, data: impl Into<Arc<[u8]>>) -> io::Result<Submission> {
         let data: Arc<[u8]> = data.into();
@@ -309,5 +331,25 @@ impl Journal {
             p.failed || durable(&p.prefix, target)
         });
         durable(&progress.prefix, target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rr_keyspace::SmallBytes;
+
+    #[test]
+    fn small_bytes_bincode_matches_vec_wire_format_and_roundtrips() {
+        for len in [0usize, 1, 63, 64, 65, 4096] {
+            let raw: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
+            let sb = SmallBytes::from(raw.clone());
+            let vec_bytes = bincode::serialize(&raw).unwrap();
+            let sb_bytes = bincode::serialize(&sb).unwrap();
+            assert_eq!(sb_bytes, vec_bytes, "mismatch at len={len}");
+            let dec_sb: SmallBytes = bincode::deserialize(&vec_bytes).unwrap();
+            assert_eq!(dec_sb.as_slice(), raw.as_slice(), "decode at len={len}");
+            let dec_vec: Vec<u8> = bincode::deserialize(&sb_bytes).unwrap();
+            assert_eq!(dec_vec, raw, "vec decode at len={len}");
+        }
     }
 }

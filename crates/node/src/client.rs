@@ -3,7 +3,7 @@ mod pubsub;
 use super::cluster;
 use super::support::{client_info, is_blocking};
 use rr_commands::Op;
-use rr_engine::{Connection, Engine, PushSink};
+use rr_engine::{Connection, Engine, PushSink, READ_BLOCK, WRITE_BLOCK};
 use rr_kernel::{Args, Reply, integer};
 use rr_resp::Protocol;
 use rr_sessions::{Backend, Session};
@@ -130,6 +130,11 @@ impl Backend for Adapter {
     }
 }
 struct Sink(Outbound);
+impl Sink {
+    fn mark_shared(&self) {
+        self.0.mark_shared();
+    }
+}
 impl PushSink for Sink {
     fn push(&self, reply: Reply) {
         self.0.send(reply)
@@ -144,7 +149,7 @@ pub(crate) struct Client {
     acl_gen: u64,
     unrestricted: bool,
     authed: bool,
-    sink: Option<Arc<dyn PushSink>>,
+    sink: Option<Arc<Sink>>,
     channels: BTreeSet<Vec<u8>>,
     shard_channels: BTreeSet<Vec<u8>>,
     patterns: BTreeSet<Vec<u8>>,
@@ -209,7 +214,10 @@ impl Client {
         self.acl_gen = self.acl.generation();
         self.unrestricted = self.acl.is_unrestricted(&user);
         self.user = user;
-        self.acl_state.lock().unwrap().user = self.user.clone();
+        self.acl_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .user = self.user.clone();
         self.refresh_fast_ok();
     }
 }
@@ -241,7 +249,10 @@ impl rr_transport::Client for Client {
     }
     fn attach(&mut self, outbound: Outbound) {
         self.sink = Some(Arc::new(Sink(outbound.clone())));
-        self.acl_state.lock().unwrap().outbound = Some(outbound);
+        self.acl_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .outbound = Some(outbound);
         self.admin
             .register_acl_client(self.id, self.acl_state.clone());
     }
@@ -253,23 +264,24 @@ impl rr_transport::Client for Client {
         p: &mut Protocol,
         out: &mut rr_transport::Output,
     ) -> io::Result<Option<usize>> {
-        let start = cursor;
+        if !(self.fast_ok && self.acl_gen == self.acl.generation()) {
+            return Ok(None);
+        }
         let db = self.session.db();
         let protocol = *p;
-        let fast_ok = self.fast_ok;
-        let acl_gen = self.acl_gen;
-        let acl = &self.acl;
         let conn = &mut self.session.backend_mut().conn;
+        let blocked = conn.fast_blocked();
+        if blocked == (READ_BLOCK | WRITE_BLOCK) {
+            return Ok(None);
+        }
         let seed = conn.hash_seed();
-        loop {
-            if !(fast_ok && acl_gen == acl.generation()) {
-                break;
-            }
-            let Some(frame) = rr_resp::parse_fast_get_set(buf, cursor) else {
-                break;
-            };
+        let start = cursor;
+        while let Some(frame) = rr_resp::parse_fast_get_set(buf, cursor) {
             match frame {
                 rr_resp::FastFrame::Get { key, next } => {
+                    if blocked & READ_BLOCK != 0 {
+                        break;
+                    }
                     let handled = conn.try_fast_get_with_seed(db, key, seed, |read| {
                         write_fast_get(out, protocol, read)
                     });
@@ -279,7 +291,10 @@ impl rr_transport::Client for Client {
                     cursor = next;
                 }
                 rr_resp::FastFrame::Set { key, value, next } => {
-                    if !conn.fast_set_string_with_seed(db, key, value, seed) {
+                    if blocked != 0 {
+                        break;
+                    }
+                    if !conn.fast_set_string_with_seed_prechecked(db, key, value, seed) {
                         break;
                     }
                     out.bytes_mut().extend_from_slice(b"+OK\r\n");
@@ -287,7 +302,7 @@ impl rr_transport::Client for Client {
                 }
             }
         }
-        Ok((cursor != start).then_some(cursor))
+        Ok((cursor > start).then_some(cursor))
     }
     fn request(&mut self, mut args: Args, p: &mut Protocol) -> (Reply, bool) {
         let mut name: Cow<'_, str> = upper_cow(args.first().map(Vec::as_slice).unwrap_or(b""));

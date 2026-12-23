@@ -116,25 +116,11 @@ fn key_hash_generic(mut h: u64, key: &[u8]) -> u64 {
     h ^ (h >> 29)
 }
 
-/// Append a small payload without a generic memcpy call on common 64-byte
-/// values; larger payloads retain the optimized slice copy path.
+/// Append bytes using the standard slice bulk copy so LLVM selects the best
+/// platform copy primitive without byte-by-byte remainder loops.
 #[inline(always)]
 pub fn extend_bytes(dst: &mut Vec<u8>, src: &[u8]) {
-    if src.len() == 64 {
-        // Borrow directly across Vec growth. A by-value array here stages the
-        // payload on the stack before the capacity check.
-        dst.extend_from_slice(&src[..64]);
-    } else if src.len() <= 128 {
-        let mut chunks = src.chunks_exact(16);
-        for chunk in &mut chunks {
-            dst.extend_from_slice(&chunk[..16]);
-        }
-        for &byte in chunks.remainder() {
-            dst.push(byte);
-        }
-    } else {
-        dst.extend_from_slice(src);
-    }
+    dst.extend_from_slice(src);
 }
 
 pub fn integer(b: &[u8]) -> Option<i64> {

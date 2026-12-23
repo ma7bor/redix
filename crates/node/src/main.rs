@@ -16,7 +16,6 @@ use rr_engine::Engine;
 use rr_kernel::Reply;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use support::bind_addr;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = Config::parse(std::env::args().skip(1))?;
@@ -67,7 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         engine.follow_addr_with_port(host, *port, self_port)?;
     }
     let replica_flag = engine.replica_flag();
-    replica_flag.store(cfg.replica_of.is_some(), Ordering::Release);
+    engine.set_replica(cfg.replica_of.is_some());
     let master_addr: Arc<std::sync::Mutex<Option<(String, u16)>>> =
         Arc::new(std::sync::Mutex::new(cfg.replica_of.clone()));
     let mut config_map = cfg.map.clone();
@@ -169,12 +168,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let eng = engine.clone();
         let adm = admin.clone();
         let cl = cluster.clone();
+        let tls_limit = admin.maxclients.clone();
         std::thread::Builder::new()
             .name("tls-listener".into())
             .spawn(move || {
-                let _ = rr_transport::listen_tls(listener, tls_config, |id| {
-                    make_client(&eng, &adm, id + 1_000_000, cl.clone())
-                });
+                let _ =
+                    rr_transport::listen_tls_with_limit(listener, tls_config, tls_limit, |id| {
+                        make_client(&eng, &adm, id + 1_000_000, cl.clone())
+                    });
             })?;
     }
     println!(
@@ -185,7 +186,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     io::Write::flush(&mut io::stdout())?;
     let cl = cluster.clone();
-    rr_transport::listen(socket, move |id| {
+    let maxclients = admin.maxclients.clone();
+    rr_transport::listen_with_limit(socket, maxclients, move |id| {
         make_client(&engine, &admin, id, cl.clone())
     })?;
     Ok(())

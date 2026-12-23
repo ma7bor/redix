@@ -21,7 +21,9 @@ struct ReplicaAck {
 struct State {
     replid: String,
     offset: u64,
-    backlog: VecDeque<u8>,
+    backlog: VecDeque<Block>,
+    backlog_bytes: usize,
+    backlog_head_offset: usize,
     next_replica: u64,
     peers: BTreeMap<u64, std::net::SocketAddr>,
     subscribers: BTreeMap<u64, SyncSender<Block>>,
@@ -51,6 +53,8 @@ impl Feed {
             replid: hex_replid(),
             offset: 0,
             backlog: VecDeque::new(),
+            backlog_bytes: 0,
+            backlog_head_offset: 0,
             next_replica: 0,
             peers: BTreeMap::new(),
             subscribers: BTreeMap::new(),
@@ -100,12 +104,12 @@ impl Feed {
         if g.replid != replid || offset > g.offset {
             return None;
         }
-        let backlog_start = g.offset - g.backlog.len() as u64;
+        let backlog_start = g.offset - g.backlog_bytes as u64;
         if offset < backlog_start {
             return None;
         }
         let skip = (offset - backlog_start) as usize;
-        let missed: Vec<u8> = g.backlog.iter().skip(skip).copied().collect();
+        let missed = read_backlog(&g, skip, (g.offset - offset) as usize);
         let id = g.next_replica;
         g.next_replica += 1;
         let (tx, rx) = mpsc::sync_channel::<Block>(128);
@@ -130,11 +134,7 @@ impl Feed {
     pub fn publish(&self, frame: impl Into<Arc<[u8]>>) {
         let block: Block = frame.into();
         let mut g = self.state.0.lock().unwrap();
-        g.offset = g.offset.saturating_add(block.len() as u64);
-        g.backlog.extend(block.iter().copied());
-        while g.backlog.len() > BACKLOG_LIMIT {
-            g.backlog.pop_front();
-        }
+        push_backlog(&mut g, block.clone(), BACKLOG_LIMIT);
         let mut dead = vec![];
         for (&id, tx) in &g.subscribers {
             match tx.try_send(block.clone()) {
@@ -454,6 +454,91 @@ impl Upstream {
         }
     }
 }
+fn push_backlog(g: &mut State, block: Block, limit: usize) {
+    g.offset = g.offset.saturating_add(block.len() as u64);
+    if block.is_empty() || limit == 0 {
+        return;
+    }
+    if block.len() >= limit {
+        g.backlog.clear();
+        g.backlog_head_offset = block.len() - limit;
+        g.backlog_bytes = limit;
+        g.backlog.push_back(block);
+        return;
+    }
+    g.backlog_bytes += block.len();
+    g.backlog.push_back(block);
+    while g.backlog_bytes > limit {
+        let excess = g.backlog_bytes - limit;
+        let front_rem = g.backlog[0].len() - g.backlog_head_offset;
+        if excess >= front_rem {
+            g.backlog.pop_front();
+            g.backlog_bytes -= front_rem;
+            g.backlog_head_offset = 0;
+        } else {
+            g.backlog_head_offset += excess;
+            g.backlog_bytes -= excess;
+        }
+    }
+}
+fn read_backlog(g: &State, mut skip: usize, len: usize) -> Vec<u8> {
+    let mut missed = Vec::with_capacity(len);
+    for (idx, blk) in g.backlog.iter().enumerate() {
+        let base = if idx == 0 { g.backlog_head_offset } else { 0 };
+        let avail = blk.len() - base;
+        if skip >= avail {
+            skip -= avail;
+            continue;
+        }
+        missed.extend_from_slice(&blk[base + skip..]);
+        skip = 0;
+    }
+    missed
+}
 fn select(db: i64) -> rr_kernel::Args {
     vec![b"SELECT".to_vec(), db.to_string().into_bytes()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_state() -> State {
+        State {
+            replid: "test".into(),
+            offset: 0,
+            backlog: VecDeque::new(),
+            backlog_bytes: 0,
+            backlog_head_offset: 0,
+            next_replica: 0,
+            peers: BTreeMap::new(),
+            subscribers: BTreeMap::new(),
+            replicas: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn block_backlog_eviction_and_partial_resync_offsets() {
+        let mut s = empty_state();
+        push_backlog(&mut s, Arc::from(&b"abcd"[..]), 10);
+        push_backlog(&mut s, Arc::from(&b"efgh"[..]), 10);
+        push_backlog(&mut s, Arc::from(&b"ijkl"[..]), 10);
+        // Retained window is [2, 12): "cdefghijkl".
+        assert_eq!(s.offset, 12);
+        assert_eq!(s.backlog_bytes, 10);
+        assert_eq!(s.backlog_head_offset, 2);
+        assert_eq!(read_backlog(&s, 0, 10), b"cdefghijkl");
+        assert_eq!(read_backlog(&s, 3, 7), b"fghijkl");
+        assert_eq!(read_backlog(&s, 6, 4), b"ijkl");
+        // Whole-block eviction across head.
+        push_backlog(&mut s, Arc::from(&b"mnop"[..]), 10);
+        // Retained window is [6, 16): "ghijklmnop".
+        assert_eq!(s.backlog_bytes, 10);
+        assert_eq!(read_backlog(&s, 0, 10), b"ghijklmnop");
+        // Single block larger than limit trims head offset directly.
+        push_backlog(&mut s, Arc::from(&b"0123456789ABCDEF"[..]), 10);
+        assert_eq!(s.backlog.len(), 1);
+        assert_eq!(s.backlog_bytes, 10);
+        assert_eq!(read_backlog(&s, 0, 10), b"6789ABCDEF");
+    }
 }

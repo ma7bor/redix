@@ -695,7 +695,7 @@ impl TrueTime {
         Ok(ts)
     }
     pub fn fencing_token(&self) -> Result<u64, ClockError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if self.config.enabled {
             let interval = self.evolve_at(&inner, Instant::now());
             if !interval.trusted() {
@@ -710,10 +710,20 @@ impl TrueTime {
         inner.last_token = next;
         Ok(next)
     }
+    /// Advance the monotonic fencing token floor after recovering or replicating leases.
+    pub fn raise_fencing_token(&self, min_token: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if min_token > inner.last_token {
+            inner.last_token = min_token;
+        }
+    }
     pub fn last_commit_ts_ms(&self) -> i64 {
-        self.inner.lock().unwrap().last_commit_ts_ms
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_commit_ts_ms
     }
     pub fn epoch(&self) -> u64 {
-        self.inner.lock().unwrap().epoch
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).epoch
     }
 }

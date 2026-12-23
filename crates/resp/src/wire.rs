@@ -147,9 +147,6 @@ fn fast_bulk(b: &[u8], p: usize) -> Option<(&[u8], usize)> {
             && u16::from_le_bytes([s[3], s[4]]) == 0x0a0d
         {
             let len = (d0 - b'0') as usize * 10 + (d1 - b'0') as usize;
-            if len > MAX_BULK {
-                return None;
-            }
             let body_end = 5 + len;
             if s.len() < body_end + 2 {
                 return None;
@@ -449,16 +446,32 @@ fn push_bulk_header(out: &mut Vec<u8>, len: usize) {
 pub fn write_bulk_header(out: &mut Vec<u8>, len: usize) {
     push_bulk_header(out, len);
 }
+#[inline(never)]
+fn write_bulk_general(out: &mut Vec<u8>, bytes: &[u8]) {
+    let extra = if bytes.len() < 10 {
+        6
+    } else if bytes.len() < 100 {
+        7
+    } else if bytes.len() < 1000 {
+        8
+    } else {
+        26
+    };
+    out.reserve(bytes.len() + extra);
+    push_bulk_header(out, bytes.len());
+    rr_kernel::extend_bytes(out, bytes);
+    out.extend_from_slice(b"\r\n");
+}
 #[inline(always)]
 pub fn write_bulk(out: &mut Vec<u8>, bytes: &[u8]) {
     if bytes.len() == 64 {
+        out.reserve(71);
         out.extend_from_slice(b"$64\r\n");
         out.extend_from_slice(&bytes[..64]);
+        out.extend_from_slice(b"\r\n");
     } else {
-        push_bulk_header(out, bytes.len());
-        rr_kernel::extend_bytes(out, bytes);
+        write_bulk_general(out, bytes);
     }
-    out.extend_from_slice(b"\r\n");
 }
 
 pub fn write(w: &mut impl Write, p: Protocol, r: &Reply) -> io::Result<()> {

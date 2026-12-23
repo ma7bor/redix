@@ -6,7 +6,7 @@ impl Admin {
         let sub = a.get(1).map(|x| x.to_ascii_uppercase()).unwrap_or_default();
         match sub.as_slice() {
             b"GET" if a.len() >= 3 => {
-                let cfg = self.config.lock().unwrap();
+                let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
                 let mut out = vec![];
                 for pat in &a[2..] {
                     let p = pat.to_ascii_lowercase();
@@ -20,7 +20,7 @@ impl Admin {
                 Reply::Map(out)
             }
             b"SET" if a.len() >= 4 && (a.len() - 2).is_multiple_of(2) => {
-                let mut cfg = self.config.lock().unwrap();
+                let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
                 let mut staged = BTreeMap::new();
                 let mut memory = None;
                 let mut policy = None;
@@ -37,6 +37,16 @@ impl Admin {
                     };
                     let mut value = pair[1].clone();
                     match key.as_str() {
+                        "maxclients" => {
+                            let Some(n) = std::str::from_utf8(&value)
+                                .ok()
+                                .and_then(|x| x.parse::<usize>().ok())
+                                .filter(|n| *n > 0)
+                            else {
+                                return invalid("argument must be a positive integer");
+                            };
+                            value = n.to_string().into_bytes();
+                        }
                         "maxmemory" => {
                             let Some(bytes) = rr_engine::parse_memory_bytes(&value) else {
                                 return invalid("argument must be a memory value");
@@ -128,6 +138,12 @@ impl Admin {
                         ));
                     }
                 }
+                if let Some(mc) = staged.get("maxclients")
+                    && let Ok(s) = std::str::from_utf8(mc)
+                    && let Ok(n) = s.parse::<usize>()
+                {
+                    self.maxclients.store(n, Ordering::Release);
+                }
                 if let Some(p) = policy {
                     self.engine.set_maxmemory_policy(p);
                 }
@@ -159,7 +175,12 @@ impl Admin {
     }
     pub(super) fn role(&self) -> Reply {
         let offset = Reply::Int(self.engine.replication_offset() as i64);
-        if let Some((host, port)) = self.master.lock().unwrap().clone() {
+        if let Some((host, port)) = self
+            .master
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             let state = if self.engine.upstream_connected() {
                 "connected"
             } else {
@@ -173,8 +194,8 @@ impl Admin {
                 offset,
             ]);
         }
-        let replicas = self.replicas.lock().unwrap();
-        let ports = self.replica_ports.lock().unwrap();
+        let replicas = self.replicas.lock().unwrap_or_else(|e| e.into_inner());
+        let ports = self.replica_ports.lock().unwrap_or_else(|e| e.into_inner());
         let connections = replicas
             .iter()
             .filter_map(|(id, socket)| {
@@ -268,8 +289,9 @@ impl Admin {
         let maxmemory = self.engine.maxmemory();
         let maxmemory_human = rr_engine::human_bytes(maxmemory);
         let policy = self.engine.maxmemory_policy().as_str();
+        let maxclients = self.maxclients.load(Ordering::Acquire);
         let text = format!(
-            "# Server\r\nredis_version:{version}\r\nredis_mode:{mode}\r\nrun_id:{runid}\r\nprocess_id:{}\r\n\r\n# Clients\r\nconnected_clients:1\r\nmaxclients:256\r\n\r\n# Memory\r\nused_memory:{used}\r\nused_memory_human:{used_human}\r\nused_memory_rss:{used}\r\nused_memory_rss_human:{used_human}\r\nmaxmemory:{maxmemory}\r\nmaxmemory_human:{maxmemory_human}\r\nmaxmemory_policy:{policy}\r\nmem_fragmentation_ratio:1.00\r\n\r\n# Persistence\r\nloading:0\r\nrdb_bgsave_in_progress:0\r\nrdb_changes_since_last_save:{changes}\r\nrdb_last_save_time:{last}\r\naof_enabled:{}\r\n\r\n{repl}\r\n{cinfo}# Stats\r\ntotal_connections_received:1\r\ntotal_commands_processed:0\r\nkeyspace_hits:0\r\nkeyspace_misses:0\r\n\r\n# Keyspace\r\n",
+            "# Server\r\nredis_version:{version}\r\nredis_mode:{mode}\r\nrun_id:{runid}\r\nprocess_id:{}\r\n\r\n# Clients\r\nconnected_clients:1\r\nmaxclients:{maxclients}\r\n\r\n# Memory\r\nused_memory:{used}\r\nused_memory_human:{used_human}\r\nused_memory_rss:{used}\r\nused_memory_rss_human:{used_human}\r\nmaxmemory:{maxmemory}\r\nmaxmemory_human:{maxmemory_human}\r\nmaxmemory_policy:{policy}\r\nmem_fragmentation_ratio:1.00\r\n\r\n# Persistence\r\nloading:0\r\nrdb_bgsave_in_progress:0\r\nrdb_changes_since_last_save:{changes}\r\nrdb_last_save_time:{last}\r\naof_enabled:{}\r\n\r\n{repl}\r\n{cinfo}# Stats\r\ntotal_connections_received:1\r\ntotal_commands_processed:0\r\nkeyspace_hits:0\r\nkeyspace_misses:0\r\n\r\n# Keyspace\r\n",
             std::process::id(),
             u8::from(self.engine.aof_enabled()),
         );
