@@ -48,3 +48,11 @@ This run was conducted under sustained background load. On this host, a no-op lo
 - Configurations: `1c-P256` and `16c-P16`; Redis vs Redix medians: 1c-P256 GET 6.18M vs 1.20M (5.14×), SET 6.49M vs 0.84M (7.73×), Mixed 4.69M vs 0.87M (5.38×); 16c-P16 GET 2.48M vs 0.69M (3.61×), SET 2.64M vs 0.57M (4.67×), Mixed 2.45M vs 0.64M (3.83×)
 - Files: `2026-12-20-redis-vs-redix.json`, `2026-12-20-redis-vs-redix.csv`, `2026-12-20-redis-vs-redix.txt`
 
+## 2026-12-23 I/O
+
+- Run date: **23 December 2026** (local `2026-12-23T17:21:10+0200`); host: Intel Core i9-9880H (8 physical / 16 logical cores), 16 GB RAM, macOS 15.7.5; host load at start `3.72 5.16 4.93`
+- Redis: `/usr/local/bin/redis-server` 7.4.7; durable runs use `--appendonly yes --appendfsync always`
+- Redix: `rr-node --shards 16`, release `lto = "fat"`, `codegen-units = 1`; durable runs add `--aof` or `--journal`; binary SHA-256 `f14afc0daca556f99ad0543261189581a7b2c6e3215e58367d59b26ef6bf4e53`
+- Protocol: 5 paired trials of 0.5 seconds per case with alternating server order, pipeline depth 1, loopback TCP. Payload cases use 4 clients and 1 KiB, 16 KiB, 64 KiB and 1 MiB values; durable cases use 64-byte SET with 1, 16 and 64 clients
+- Validation: SET replies in full; GET replies by length, framing, one byte in every 4 KiB, and the last byte; zero failures
+- Files: `2026-12-23-io.json` (medians, and every raw trial under `rows`). Sources: `tools/io_benchmark.py`, `tools/io_client.c`

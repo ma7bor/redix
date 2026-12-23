@@ -32,6 +32,10 @@
   <a href="https://github.com/DrHazemAli/well-architected"><img alt="WAES 1.0 mission-critical verification" src="docs/assets/repo/waes-mission-critical-badge.svg" width="220"></a>
 </p>
 
+<p align="center">
+  <a href="https://www.producthunt.com/products/redix-2?embed=true&amp;utm_source=badge-featured&amp;utm_medium=badge&amp;utm_campaign=badge-redix-2" target="_blank" rel="noopener noreferrer"><img alt="Redix - The Redis-compatible data server built for multicore speed | Product Hunt" width="250" height="54" src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1376513&amp;theme=light&amp;t=1798036888546"></a>
+</p>
+
 ---
 
 <strong>
@@ -75,6 +79,27 @@ Rust is the implementation language. Architecture is the reason this project exi
 Redix is a single-binary Redis-compatible server. It speaks RESP2 and RESP3, persists to native journals and Redis-compatible RDB/AOF formats, replicates with PSYNC, forms Cluster and Sentinel deployments, enforces ACL v2, and runs Lua scripts and Functions.
 
 Every subsystem is tested against Redis: protocols, persistence, replication, Cluster, Sentinel, ACL, Functions, modules, and bounded-clock behavior.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><a href="docs/start/01-getting-started.md"><img src="docs/assets/repo/redix-1-redix.png" alt="Redix: a Redis-compatible in-memory server, built in Rust. Speaks Redis. Answers faster." width="100%"></a></td>
+    <td width="50%"><a href="docs/deep-dives/14-benchmarks.md"><img src="docs/assets/repo/redix-2-benchmark.png" alt="7.73x the SET throughput of Redis, with 5.38x on an 80/20 mix and 5.14x on GET" width="100%"></a></td>
+  </tr>
+  <tr>
+    <td width="50%"><a href="docs/deep-dives/14-benchmarks.md#server-cpu-per-operation"><img src="docs/assets/repo/redix-3-cpu.png" alt="Same core, same 5 microseconds: about 4 SETs on Redis and about 60 on Redix" width="100%"></a></td>
+    <td width="50%"><a href="docs/deep-dives/12-architecture.md"><img src="docs/assets/repo/redix-4-architecture.png" alt="Every core gets its own keys: 1 to 64 shards, one lock order for every transaction, no global locks" width="100%"></a></td>
+  </tr>
+  <tr>
+    <td width="50%"><a href="docs/start/03-capabilities.md"><img src="docs/assets/repo/redix-5-compatible.png" alt="A redis-cli session against Redix: 114 of 114 replies identical to Redis" width="100%"></a></td>
+    <td width="50%"><a href="docs/deep-dives/13-bounded-time.md"><img src="docs/assets/repo/redix-6-time.png" alt="Every clock is wrong. Redix knows by how much: a key expires only when even the earliest possible time is past its deadline" width="100%"></a></td>
+  </tr>
+  <tr>
+    <td width="50%"><a href="docs/operate/06-persistence.md"><img src="docs/assets/repo/redix-7-durability.png" alt="When Redix says OK, it means it: in journal mode every confirmed write is already on disk" width="100%"></a></td>
+    <td width="50%"><a href="docs/start/01-getting-started.md"><img src="docs/assets/repo/redix-8-install.png" alt="One command, then PONG: install Redix, start it, and ping it" width="100%"></a></td>
+  </tr>
+</table>
 
 ## Quick start
 
@@ -130,6 +155,23 @@ Every benchmark reply was validated by the client with **zero validation failure
 For large reads, values ≥16 KiB use a zero-copy vectored write path: 1 MiB GET measured **3.38–5.84 GB/s** for Redix versus **2.24–3.08 GB/s** for Redis (**1.46–2.04×**).
 
 Benchmark data: revised Redis comparison [JSON](docs/benchmarks/2026-12-20-redis-vs-redix.json) · [CSV](docs/benchmarks/2026-12-20-redis-vs-redix.csv) · [TXT](docs/benchmarks/2026-12-20-redis-vs-redix.txt); canary-vs-current fast-path pair [JSON](docs/benchmarks/2026-12-20-fastpath.json) · [CSV](docs/benchmarks/2026-12-20-fastpath.csv) · [TXT](docs/benchmarks/2026-12-20-fastpath.txt); original saved run [JSON](docs/benchmarks/2026-12-20.json) · [64-byte CSV](docs/benchmarks/2026-12-20.csv) · [large-read CSV](docs/benchmarks/2026-12-20-large-read.csv). Benchmark client sources: [benchmark_client.c](tools/benchmark_client.c), [bulk_read_client.c](tools/bulk_read_client.c).
+
+### I/O
+
+How fast payload bytes move between a client and the server: 4 connections, one request at a time each, measured on 23 December 2026 on the same workstation. Medians of 5 paired trials, every reply checked, zero failures.
+
+| Operation | Value size | Redis GB/s | Redix GB/s | Ratio |
+|---|---:|---:|---:|---:|
+| GET | 1 KiB | 0.10 | 0.13 | **1.34×** |
+| GET | 16 KiB | 1.11 | 1.87 | **1.69×** |
+| GET | 64 KiB | 2.70 | 4.85 | **1.79×** |
+| GET | 1 MiB | 4.29 | 7.54 | **1.76×** |
+| SET | 1 KiB | 0.09 | 0.14 | **1.52×** |
+| SET | 16 KiB | 1.27 | 1.97 | **1.55×** |
+| SET | 64 KiB | 3.26 | 4.72 | **1.45×** |
+| SET | 1 MiB | 4.77 | 6.32 | **1.33×** |
+
+With every write synced to disk before the reply, the disk sets the pace and both servers run close to each other. The [I/O results](docs/deep-dives/14-benchmarks.md#io) include those runs, system calls and CPU per request. Raw trials: [JSON](docs/benchmarks/2026-12-23-io.json). Run it yourself with [io_benchmark.py](tools/io_benchmark.py) and [io_client.c](tools/io_client.c).
 
 Open the [interactive benchmark visualization](docs/assets/repo/concurrency.svg) for neon line-chart views, or read the [full benchmark details](docs/deep-dives/14-benchmarks.md#results).
 

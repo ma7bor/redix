@@ -41,6 +41,41 @@ Measured with a validated 1 MiB GET client (400 timed requests per trial, three 
 | 4 | 4 | 2.24 | 3.86 | 1.72× |
 | 16 | 1 | 2.32 | 3.38 | 1.46× |
 
+### I/O
+
+This suite measures bytes and system calls instead of small-request throughput. It ran on **23 December 2026** on the same workstation, against Redis 7.4.7. Each server and case has 5 paired trials of 0.5 seconds with alternating order, one request in flight per connection, and zero validation failures. Figures are medians.
+
+**Payload throughput**, memory only, 4 clients:
+
+| Operation | Value size | Redis GB/s | Redix GB/s | Redix ratio | Redis syscalls/op | Redix syscalls/op | Redis CPU µs/op | Redix CPU µs/op |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| GET | 1 KiB | 0.10 | 0.13 | 1.34× | 2.5 | 2.0 | 10.3 | 10.8 |
+| GET | 16 KiB | 1.11 | 1.87 | 1.69× | 2.5 | 2.0 | 14.7 | 13.2 |
+| GET | 64 KiB | 2.70 | 4.85 | 1.79× | 3.5 | 2.0 | 24.1 | 19.3 |
+| GET | 1 MiB | 4.29 | 7.54 | 1.76× | 3.4 | 2.0 | 244.7 | 261.6 |
+| SET | 1 KiB | 0.09 | 0.14 | 1.52× | 2.5 | 2.0 | 11.0 | 10.2 |
+| SET | 16 KiB | 1.27 | 1.97 | 1.55× | 2.5 | 2.0 | 12.7 | 11.5 |
+| SET | 64 KiB | 3.26 | 4.72 | 1.45× | 3.5 | 3.5 | 20.0 | 22.7 |
+| SET | 1 MiB | 4.77 | 6.32 | 1.33× | 3.6 | 23.0 | 219.2 | 375.7 |
+
+A GET costs Redix about two system calls at every size: one read and one vectored write. A large SET arrives in pieces, because each connection has its own thread that reads data as soon as it lands. That finishes sooner than Redis at 1 MiB, but uses more CPU.
+
+**Durable writes**, 64-byte SET, synced to disk before each reply. Redis runs with `appendfsync always`:
+
+| Clients | Redis AOF writes/s | Redix AOF writes/s | Redix journal writes/s |
+|---:|---:|---:|---:|
+| 1 | 52 | 51 | 50 |
+| 16 | 415 | 395 | 401 |
+| 64 | 1,723 | 1,604 | 1,592 |
+
+The disk sync dominates here, so all three land within about 8% of each other. Both servers share one sync between concurrent writes, which is why throughput grows with the number of clients.
+
+```sh
+cc -O3 -pthread -o io_client tools/io_client.c
+python3 tools/io_benchmark.py --redis /usr/local/bin/redis-server \
+  --redix target/release/rr-node --client ./io_client --out io.json
+```
+
 ### Saved benchmark data
 
 - [Benchmark data directory](../benchmarks/README.md) — method, protocol, and file guide.
@@ -50,6 +85,8 @@ Measured with a validated 1 MiB GET client (400 timed requests per trial, three 
 - [benchmark_client.c](../../tools/benchmark_client.c) and [bulk_read_client.c](../../tools/bulk_read_client.c) — validated C clients used for the saved run.
 - [2026-12-20-fastpath.json](../benchmarks/2026-12-20-fastpath.json), [CSV](../benchmarks/2026-12-20-fastpath.csv), [TXT](../benchmarks/2026-12-20-fastpath.txt) — frozen fast-path canary-vs-current paired run.
 - [2026-12-20-redis-vs-redix.json](../benchmarks/2026-12-20-redis-vs-redix.json), [CSV](../benchmarks/2026-12-20-redis-vs-redix.csv), [TXT](../benchmarks/2026-12-20-redis-vs-redix.txt) — frozen fast-path Redis-vs-Redix paired run.
+- [2026-12-23-io.json](../benchmarks/2026-12-23-io.json) — I/O run: every raw trial, medians, system calls and CPU per operation.
+- [io_benchmark.py](../../tools/io_benchmark.py) and [io_client.c](../../tools/io_client.c) — the I/O suite and its validated client.
 
 The original saved run contains **18 timed 64-byte trials** (3 workloads × 2 servers × 3 trials × 2,000,000 operations = **36,000,000 timed operations**) plus **24 large-read trials**, with zero response validation failures. The new paired fast-path captures cover both configurations (2 configurations × 3 workloads × 2 servers × 5 trials × 3,000,000 operations = **180,000,000 timed operations**) as summary output without raw per-trial rows. `sh tools/verify.sh` passes (boundaries, formatting, clippy `-D warnings`, workspace tests, debug build, live checks); `tools/live.py` matches all 114 differential Redis responses; `tools/recovery.py` passes RDB/AOF/replication checks.
 

@@ -61,8 +61,32 @@ Because each entry stores absolute deadlines and concrete IDs, the shard count i
 ### Hot-path fast path and zero-copy replies
 
 - TCP reads parse canonical `GET` and `SET` frames directly into borrowed `FastFrame` slices in the zero-allocation request loop; other complete small bulk arrays (control commands with up to three arguments) use a borrowed 64-byte `SmallFrame` on the stack. No argument vectors are allocated. Fragmented, inline, malformed, larger, or non-canonical frames fall back to the full owned parser and preserve exact protocol errors.
-- For the legacy in-memory standalone configuration with the default unrestricted user, plain `GET` and unconditional `SET` enter the direct engine path using a per-connection cached process hash seed, one 64-byte aligned slot/cell per key, and in-place `SmallBytes` storage for values up to 64 bytes. It still checks ACL generation, authentication, protocol/multi state, module registration, replica/journal/feed status, clock mode, and expiry before taking the shard lock; every other state uses the full overlay/transaction path.
+- For the legacy in-memory standalone configuration with the default unrestricted user, plain `GET` and unconditional `SET` enter the direct engine path using a per-connection cached process hash seed, one 32-byte table slot per key, and in-place `SmallBytes` storage for values up to 64 bytes. It still checks ACL generation, authentication, protocol/multi state, module registration, replica/journal/feed status, clock mode, and expiry before taking the shard lock; every other state uses the full overlay/transaction path.
 - Large `GET` replies (values ≥16 KiB) keep an immutable `Arc<Entry>` and emit the RESP header, stored payload, and terminator with `write_vectored` (`writev`). The payload is never copied into a reply buffer; a concurrent write replaces the entry through `Arc::make_mut`, so the in-flight reply reads the old snapshot safely.
+
+### Collections change in place
+
+Lists, hashes, sets, sorted sets and Streams can hold thousands of items, so a command must not pay for the items it does not touch.
+
+```mermaid
+flowchart TB
+    W[Collection write on one key] --> Q{Journal, AOF, or replica attached?}
+    Q -->|no| S{Shared with a snapshot<br/>or a reply in flight?}
+    S -->|no| E[Edit the stored value]
+    S -->|yes| C[Copy once, then edit the copy]
+    Q -->|yes| O[Stage the new value in the overlay]
+    O --> F[Persist and replicate its effects] --> I[Install]
+```
+
+- **Reads borrow.** `TTL`, `XLEN`, `XRANGE`, `ZRANK`, `ZRANGE` and similar commands read the stored value under the shard's shared lock and copy only what goes into the reply. `ZRANGE` by rank fully sorts only the part it returns.
+- **Common writes edit.** Commands such as `LPUSH`, `HSET`, `SADD`, `ZADD`, `XADD` and `EXPIRE` check types and arguments first, then change the stored value under the exclusive lock. A command that fails, or changes nothing, leaves the value and its watchers alone.
+- **Snapshots stay isolated.** The value sits behind an `Arc`. If a snapshot still holds it, `Arc::make_mut` copies it before the edit.
+- **Everything else is staged.** With a journal, an AOF or a replica, the write goes through the overlay, because its effects must be recorded before they become visible. The same holds under `maxmemory`, for hashes and sets with per-item deadlines, and for the first change to a key inside `MULTI` or a script.
+
+### Socket I/O
+
+- **One write per batch.** Replies to a pipeline are gathered and sent together, over TCP and TLS alike. A small TLS reply is one encrypted record, not one per fragment. Replica acknowledgements and `MIGRATE` commands are also encoded in full before they are sent.
+- **Receive buffers follow the traffic.** A connection starts with 2 KiB and grows to 32 KiB for pipelines. The rest of a large frame is received in one go, through a 64 KiB window. From 512 KiB, a value that ends a command is received into the memory the store will keep, so it is not copied again. Space is reserved from the size the client declares, but never past 32 times the bytes already received, so a client cannot reserve memory just by announcing a large value. Receive buffers over 260 KiB are released after use.
 
 ## Crate map
 

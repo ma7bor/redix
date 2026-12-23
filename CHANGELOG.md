@@ -2,6 +2,20 @@
 
 All notable changes to Redix are recorded in this file. The format follows Keep a Changelog and semantic versioning.
 
+## [Unreleased]
+
+### Added
+- I/O benchmark against Redis covering payload throughput, durable writes, system calls and CPU per operation, with raw trials in `docs/benchmarks/2026-12-23-io.json`.
+
+### Changed
+- List, hash, set, sorted set and Stream commands read and edit the stored value in place instead of copying it, when no journal, AOF or replica needs the change recorded. `HSET` plus `HDEL` on a 5,000-field hash went from about 1,350 µs to 13 µs of server CPU per command.
+- Pipelined TLS replies, replica acknowledgements and `MIGRATE` commands are each sent in one write.
+- Large values are received in fewer reads, and from 512 KiB straight into the memory the store keeps.
+- Reduced memory per key and per connection.
+
+### Fixed
+- `GET` replies of 1,000 bytes or more on the fast path start with `$` again. In 1.0.1 the first byte was wrong, which clients reject as a protocol error.
+
 ## [1.0.1] - 2026-12-19
 
 ### Added
