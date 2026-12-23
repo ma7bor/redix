@@ -1,6 +1,8 @@
 use std::{
-    io,
-    net::TcpStream,
+    cell::Cell,
+    io::{self, Write},
+    net::{Shutdown, TcpStream},
+    ops::Deref,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -34,10 +36,55 @@ impl Drop for LiveGuard {
     }
 }
 
+const PLAIN_REFUSAL: &[u8] = b"-ERR unable to spawn client thread\r\n";
+/// A fatal `internal_error` alert, which TLS allows in clear text before the handshake.
+const TLS_REFUSAL: &[u8] = &[21, 3, 3, 0, 2, 2, 80];
+
+thread_local! {
+    static ACCEPTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks this thread as one that only accepts connections. A `Conn` dropped here never
+/// reached its client thread.
+pub(crate) fn mark_accept_thread() {
+    ACCEPTING.set(true);
+}
+
+/// A client's socket. When its thread cannot start, the unused closure is dropped on the
+/// accept thread, and that drop tells the client why. Nothing has to be disarmed on the
+/// client thread, so a connection that starts pays only for this check when it closes.
+pub(crate) struct Conn<const TLS: bool>(pub(crate) TcpStream);
+
+impl<const TLS: bool> Deref for Conn<TLS> {
+    type Target = TcpStream;
+
+    fn deref(&self) -> &TcpStream {
+        &self.0
+    }
+}
+
+impl<const TLS: bool> Drop for Conn<TLS> {
+    fn drop(&mut self) {
+        if ACCEPTING.get() {
+            refuse(&self.0, if TLS { TLS_REFUSAL } else { PLAIN_REFUSAL });
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn refuse(mut socket: &TcpStream, reply: &[u8]) {
+    // Never let a slow client hold up the accept thread.
+    if socket.set_nonblocking(true).is_ok() {
+        let _ = socket.write_all(reply);
+        let _ = socket.shutdown(Shutdown::Write);
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Makes the next `spawn` on this thread fail.
-    static FAIL_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_NEXT: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) fn spawn(
@@ -60,12 +107,7 @@ mod tests {
     use rustls::{
         ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::CertificateDer,
     };
-    use std::{
-        fs,
-        io::{Read, Write},
-        net::TcpListener,
-        path::Path,
-    };
+    use std::{fs, io::Read, net::TcpListener, path::Path};
 
     const CERT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test-only-cert.pem");
     const KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test-only-key.pem");
@@ -118,7 +160,7 @@ mod tests {
             .unwrap();
         let mut buf = Vec::new();
         client1.read_to_end(&mut buf).unwrap();
-        assert!(buf.is_empty());
+        assert_eq!(buf, PLAIN_REFUSAL);
 
         let mut client2 = TcpStream::connect(addr).unwrap();
         client2
@@ -206,7 +248,7 @@ mod tests {
             .unwrap();
         let mut buf = Vec::new();
         client1.read_to_end(&mut buf).unwrap();
-        assert!(buf.is_empty());
+        assert_eq!(buf, TLS_REFUSAL);
 
         let mut roots = RootCertStore::empty();
         for cert in crate::tls::pem_blocks(&fs::read(CERT).unwrap(), &["CERTIFICATE"]).unwrap() {

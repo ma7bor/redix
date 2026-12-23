@@ -1,6 +1,6 @@
 use super::{
     Client,
-    accept::{LiveGuard, accepted, spawn},
+    accept::{Conn, LiveGuard, accepted, mark_accept_thread, spawn},
 };
 use rr_kernel::{Reply, SocketIo, socket_io};
 use rr_resp::Protocol;
@@ -207,7 +207,7 @@ impl Read for TlsIo {
     }
 }
 fn serve_tls(
-    socket: TcpStream,
+    socket: Conn<true>,
     mut client: impl Client,
     config: Arc<ServerConfig>,
 ) -> io::Result<()> {
@@ -255,6 +255,7 @@ pub(crate) fn accept_tls_loop<C: Client + Send + 'static>(
     live: Arc<AtomicUsize>,
     factory: impl Fn(u64) -> C,
 ) -> io::Result<()> {
+    mark_accept_thread();
     for (id, entry) in incoming.enumerate() {
         let Some(socket) = accepted(entry) else {
             continue;
@@ -266,7 +267,8 @@ pub(crate) fn accept_tls_loop<C: Client + Send + 'static>(
         let guard = LiveGuard(live.clone());
         let c = factory(id as u64 + 1);
         let cfg = config.clone();
-        // Without a thread, dropping the closure closes the connection and frees its slot.
+        let socket = Conn(socket);
+        // Without a thread, dropping the closure refuses the client and frees its slot.
         let _ = spawn(format!("tls-client-{id}"), move || {
             let _guard = guard;
             let _ = serve_tls(socket, c, cfg);
@@ -325,7 +327,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let (socket, _) = listener.accept().unwrap();
-            serve_tls(socket, Echo, config)
+            serve_tls(Conn(socket), Echo, config)
         });
 
         let mut roots = RootCertStore::empty();

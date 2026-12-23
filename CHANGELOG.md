@@ -5,7 +5,7 @@ All notable changes to Redix are recorded in this file. The format follows Keep 
 ## [Unreleased]
 
 ### Fixed
-- The server keeps running when it cannot start a client thread or accept a connection, for example at the system's thread or file limit. Either failure used to stop the whole process.
+- The server keeps running when it cannot start a client thread or accept a connection, for example at the system's thread or file limit. Either failure used to stop the whole process. A client that gets no thread receives an error, or a TLS alert on the TLS port.
 
 ## [1.0.1] - 2026-12-23
 

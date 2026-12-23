@@ -2,7 +2,7 @@ use rr_kernel::{Args, Reply, SocketIo, socket_io};
 use rr_resp::{Protocol, SmallFrame, write};
 mod accept;
 mod tls;
-use accept::{LiveGuard, accepted, spawn};
+use accept::{Conn, LiveGuard, accepted, mark_accept_thread, spawn};
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
@@ -17,7 +17,7 @@ pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
 
 struct OutboundInner {
     /// Control handle: shutdown and connection takeover.
-    stream: TcpStream,
+    stream: Conn<false>,
     io: SocketIo,
     push_lock: Mutex<()>,
     push_used: AtomicBool,
@@ -591,7 +591,7 @@ impl Input {
     }
 }
 
-fn serve(socket: TcpStream, mut client: impl Client) -> io::Result<()> {
+fn serve(socket: Conn<false>, mut client: impl Client) -> io::Result<()> {
     socket.set_nodelay(true)?;
     let outbound = Outbound(Arc::new(OutboundInner {
         io: socket_io(&socket)?,
@@ -668,6 +668,7 @@ pub(crate) fn accept_loop<C: Client + Send + 'static>(
     live: Arc<AtomicUsize>,
     factory: impl Fn(u64) -> C,
 ) -> io::Result<()> {
+    mark_accept_thread();
     for (id, entry) in incoming.enumerate() {
         let Some(mut socket) = accepted(entry) else {
             continue;
@@ -680,7 +681,8 @@ pub(crate) fn accept_loop<C: Client + Send + 'static>(
         live.fetch_add(1, Ordering::Release);
         let guard = LiveGuard(live.clone());
         let c = factory(id as u64 + 1);
-        // Without a thread, dropping the closure closes the connection and frees its slot.
+        let socket = Conn(socket);
+        // Without a thread, dropping the closure refuses the client and frees its slot.
         let _ = spawn(format!("client-{id}"), move || {
             let _guard = guard;
             let _ = serve(socket, c);
