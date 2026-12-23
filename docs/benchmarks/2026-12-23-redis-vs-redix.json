@@ -1,0 +1,870 @@
+{
+  "metadata": {
+    "date_local": "2026-12-23T18:00:47+0200",
+    "hostname": "Hazems-MacBook-Pro.local",
+    "platform": "macOS-15.7.5-x86_64-i386-64bit",
+    "uname": "Darwin Hazems-MacBook-Pro.local 24.6.0 Darwin Kernel Version 24.6.0: Fri Feb 27 19:33:24 PST 2026; root:xnu-11417.140.69.709.8~1/RELEASE_X86_64 x86_64",
+    "macos_version": "15.7.5",
+    "cpu_brand": "Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz",
+    "physical_cpus": 8,
+    "logical_cpus": 16,
+    "memory_bytes": 17179869184,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+    "redis_server": "/usr/local/bin/redis-server",
+    "redis_version": "Redis server v=7.4.7 sha=4d1a341a:0 malloc=libc bits=64 build=92c195e3b301ee04",
+    "redix_version": "1.0.1",
+    "redix_binary": "rr-node",
+    "redix_sha256": "9951a2f7d1ce3a3e3856c0be64542b9476959507baee20bcfc960e18c199594f",
+    "source_git_commit": "9a5a05ad6a21ed3fa63427a2a9e2bf8d56428435",
+    "benchmark_client": {
+      "source": "tools/benchmark_client.c",
+      "sha256": "9c25fe8703b01e3874ccc924d07a4244029ae8d17d1eacacfde0592c833bdb29",
+      "compile": "cc -O3 -pthread -o .tmp/benchmark_client tools/benchmark_client.c",
+      "usage": "benchmark_client 127.0.0.1 PORT CLIENTS PIPELINE OPS MODE 1024"
+    },
+    "protocol": {
+      "value_bytes": 64,
+      "keyspace_keys": 1024,
+      "transport": "loopback TCP 127.0.0.1",
+      "redix_shards": 16,
+      "redix_clock": "legacy (default)",
+      "redix_persistence": "memory only",
+      "workloads": [
+        "get",
+        "set",
+        "mixed (80/20 GET/SET)"
+      ],
+      "configurations": [
+        "1c-P256 (1 client, pipeline 256)",
+        "16c-P16 (16 clients, pipeline 16)"
+      ],
+      "timed_ops_per_trial": 3000000,
+      "trials_per_configuration_workload": 5,
+      "trial_order": "alternating paired redis/redix order",
+      "validation": "every reply validated by C client; zero errors across all runs"
+    },
+    "host_load_at_benchmark_start": "3.54 4.69 5.45",
+    "raw_trial_rows_saved": true,
+    "notes": "Every raw trial is saved under raw_trials and in 2026-12-23-redis-vs-redix.csv; Redis launched with --bind 127.0.0.1 --port PORT --dir TMP --save '' --appendonly no; Redix with --port PORT --shards 16; both preloaded with 1024 keys via MSET.",
+    "date_utc": "2026-12-23T16:00:47Z"
+  },
+  "results": {
+    "1c-P256": {
+      "get": {
+        "redis": {
+          "median_rps": 1133178,
+          "server_user_us_per_op": 0.732,
+          "server_sys_us_per_op": 0.054
+        },
+        "redix": {
+          "median_rps": 6222943,
+          "server_user_us_per_op": 0.041,
+          "server_sys_us_per_op": 0.036
+        },
+        "redix_over_redis_ratio": 5.49,
+        "delta_median_pct": 449.16,
+        "delta_paired_median_pct": 441.82
+      },
+      "set": {
+        "redis": {
+          "median_rps": 721159,
+          "server_user_us_per_op": 1.202,
+          "server_sys_us_per_op": 0.077
+        },
+        "redix": {
+          "median_rps": 6152218,
+          "server_user_us_per_op": 0.05,
+          "server_sys_us_per_op": 0.035
+        },
+        "redix_over_redis_ratio": 8.53,
+        "delta_median_pct": 753.1,
+        "delta_paired_median_pct": 703.63
+      },
+      "mixed": {
+        "redis": {
+          "median_rps": 930099,
+          "server_user_us_per_op": 0.892,
+          "server_sys_us_per_op": 0.059
+        },
+        "redix": {
+          "median_rps": 5606292,
+          "server_user_us_per_op": 0.05,
+          "server_sys_us_per_op": 0.036
+        },
+        "redix_over_redis_ratio": 6.03,
+        "delta_median_pct": 502.76,
+        "delta_paired_median_pct": 467.85
+      }
+    },
+    "16c-P16": {
+      "get": {
+        "redis": {
+          "median_rps": 708935,
+          "server_user_us_per_op": 0.955,
+          "server_sys_us_per_op": 0.425
+        },
+        "redix": {
+          "median_rps": 2648934,
+          "server_user_us_per_op": 0.15,
+          "server_sys_us_per_op": 0.576
+        },
+        "redix_over_redis_ratio": 3.74,
+        "delta_median_pct": 273.65,
+        "delta_paired_median_pct": 262.71
+      },
+      "set": {
+        "redis": {
+          "median_rps": 573638,
+          "server_user_us_per_op": 1.332,
+          "server_sys_us_per_op": 0.41
+        },
+        "redix": {
+          "median_rps": 2655015,
+          "server_user_us_per_op": 0.185,
+          "server_sys_us_per_op": 0.569
+        },
+        "redix_over_redis_ratio": 4.63,
+        "delta_median_pct": 362.84,
+        "delta_paired_median_pct": 369.97
+      },
+      "mixed": {
+        "redis": {
+          "median_rps": 661946,
+          "server_user_us_per_op": 1.054,
+          "server_sys_us_per_op": 0.425
+        },
+        "redix": {
+          "median_rps": 2610037,
+          "server_user_us_per_op": 0.164,
+          "server_sys_us_per_op": 0.587
+        },
+        "redix_over_redis_ratio": 3.94,
+        "delta_median_pct": 294.3,
+        "delta_paired_median_pct": 279.21
+      }
+    }
+  },
+  "raw_trials": [
+    {
+      "configuration": "1c-P256",
+      "workload": "get",
+      "server": "redis",
+      "trial": 1,
+      "timed_ops": 3000000,
+      "rps": 1173339.38,
+      "errors": 0,
+      "server_user_us_per_op": 0.704196,
+      "server_sys_us_per_op": 0.053553,
+      "server_instructions_per_op": 6529.1
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "get",
+      "server": "redix",
+      "trial": 1,
+      "timed_ops": 3000000,
+      "rps": 6357373.39,
+      "errors": 0,
+      "server_user_us_per_op": 0.040177,
+      "server_sys_us_per_op": 0.034885,
+      "server_instructions_per_op": 401.01
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "set",
+      "server": "redis",
+      "trial": 1,
+      "timed_ops": 3000000,
+      "rps": 826628.69,
+      "errors": 0,
+      "server_user_us_per_op": 1.063553,
+      "server_sys_us_per_op": 0.062385,
+      "server_instructions_per_op": 10155.33
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "set",
+      "server": "redix",
+      "trial": 1,
+      "timed_ops": 3000000,
+      "rps": 6230503.72,
+      "errors": 0,
+      "server_user_us_per_op": 0.050358,
+      "server_sys_us_per_op": 0.033761,
+      "server_instructions_per_op": 401.53
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "mixed",
+      "server": "redis",
+      "trial": 1,
+      "timed_ops": 3000000,
+      "rps": 1062110.45,
+      "errors": 0,
+      "server_user_us_per_op": 0.790151,
+      "server_sys_us_per_op": 0.049,
+      "server_instructions_per_op": 7220.22
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "mixed",
+      "server": "redix",
+      "trial": 1,
+      "timed_ops": 3000000,
+      "rps": 5930611.84,
+      "errors": 0,
+      "server_user_us_per_op": 0.048186,
+      "server_sys_us_per_op": 0.034426,
+      "server_instructions_per_op": 389.05
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "get",
+      "server": "redis",
+      "trial": 1,
+      "timed_ops": 3000000,
+      "rps": 754500.22,
+      "errors": 0,
+      "server_user_us_per_op": 0.917438,
+      "server_sys_us_per_op": 0.404771,
+      "server_instructions_per_op": 8252.76
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "get",
+      "server": "redix",
+      "trial": 1,
+      "timed_ops": 3000000,
+      "rps": 2729195.57,
+      "errors": 0,
+      "server_user_us_per_op": 0.144346,
+      "server_sys_us_per_op": 0.5354,
+      "server_instructions_per_op": 1839.6
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "set",
+      "server": "redis",
+      "trial": 1,
+      "timed_ops": 3000000,
+      "rps": 574954.08,
+      "errors": 0,
+      "server_user_us_per_op": 1.32785,
+      "server_sys_us_per_op": 0.409535,
+      "server_instructions_per_op": 11720.55
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "set",
+      "server": "redix",
+      "trial": 1,
+      "timed_ops": 3000000,
+      "rps": 2645411.67,
+      "errors": 0,
+      "server_user_us_per_op": 0.185267,
+      "server_sys_us_per_op": 0.572997,
+      "server_instructions_per_op": 1864.95
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "mixed",
+      "server": "redis",
+      "trial": 1,
+      "timed_ops": 3000000,
+      "rps": 693989.82,
+      "errors": 0,
+      "server_user_us_per_op": 1.027389,
+      "server_sys_us_per_op": 0.412668,
+      "server_instructions_per_op": 8833.36
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "mixed",
+      "server": "redix",
+      "trial": 1,
+      "timed_ops": 3000000,
+      "rps": 2707415.07,
+      "errors": 0,
+      "server_user_us_per_op": 0.155917,
+      "server_sys_us_per_op": 0.541384,
+      "server_instructions_per_op": 1846.41
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "get",
+      "server": "redix",
+      "trial": 2,
+      "timed_ops": 3000000,
+      "rps": 5658850.54,
+      "errors": 0,
+      "server_user_us_per_op": 0.044395,
+      "server_sys_us_per_op": 0.039905,
+      "server_instructions_per_op": 401.41
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "get",
+      "server": "redis",
+      "trial": 2,
+      "timed_ops": 3000000,
+      "rps": 1118225.51,
+      "errors": 0,
+      "server_user_us_per_op": 0.741635,
+      "server_sys_us_per_op": 0.055501,
+      "server_instructions_per_op": 6684.33
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "set",
+      "server": "redix",
+      "trial": 2,
+      "timed_ops": 3000000,
+      "rps": 6486037.72,
+      "errors": 0,
+      "server_user_us_per_op": 0.046024,
+      "server_sys_us_per_op": 0.032769,
+      "server_instructions_per_op": 401.62
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "set",
+      "server": "redis",
+      "trial": 2,
+      "timed_ops": 3000000,
+      "rps": 663484.15,
+      "errors": 0,
+      "server_user_us_per_op": 1.250751,
+      "server_sys_us_per_op": 0.084036,
+      "server_instructions_per_op": 10186.2
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "mixed",
+      "server": "redix",
+      "trial": 2,
+      "timed_ops": 3000000,
+      "rps": 5606292.5,
+      "errors": 0,
+      "server_user_us_per_op": 0.049777,
+      "server_sys_us_per_op": 0.036201,
+      "server_instructions_per_op": 389.08
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "mixed",
+      "server": "redis",
+      "trial": 2,
+      "timed_ops": 3000000,
+      "rps": 903794.13,
+      "errors": 0,
+      "server_user_us_per_op": 0.914724,
+      "server_sys_us_per_op": 0.061539,
+      "server_instructions_per_op": 7224.62
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "get",
+      "server": "redix",
+      "trial": 2,
+      "timed_ops": 3000000,
+      "rps": 2478703.8,
+      "errors": 0,
+      "server_user_us_per_op": 0.168978,
+      "server_sys_us_per_op": 0.664934,
+      "server_instructions_per_op": 1869.42
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "get",
+      "server": "redis",
+      "trial": 2,
+      "timed_ops": 3000000,
+      "rps": 683382.35,
+      "errors": 0,
+      "server_user_us_per_op": 1.00545,
+      "server_sys_us_per_op": 0.448945,
+      "server_instructions_per_op": 8231.23
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "set",
+      "server": "redix",
+      "trial": 2,
+      "timed_ops": 3000000,
+      "rps": 2393021.95,
+      "errors": 0,
+      "server_user_us_per_op": 0.201522,
+      "server_sys_us_per_op": 0.659603,
+      "server_instructions_per_op": 1886.76
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "set",
+      "server": "redis",
+      "trial": 2,
+      "timed_ops": 3000000,
+      "rps": 541447.05,
+      "errors": 0,
+      "server_user_us_per_op": 1.406258,
+      "server_sys_us_per_op": 0.436831,
+      "server_instructions_per_op": 11693.88
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "mixed",
+      "server": "redix",
+      "trial": 2,
+      "timed_ops": 3000000,
+      "rps": 2309730.2,
+      "errors": 0,
+      "server_user_us_per_op": 0.207541,
+      "server_sys_us_per_op": 0.820773,
+      "server_instructions_per_op": 1905.45
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "mixed",
+      "server": "redis",
+      "trial": 2,
+      "timed_ops": 3000000,
+      "rps": 628339.49,
+      "errors": 0,
+      "server_user_us_per_op": 1.118628,
+      "server_sys_us_per_op": 0.449624,
+      "server_instructions_per_op": 8842.11
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "get",
+      "server": "redis",
+      "trial": 3,
+      "timed_ops": 3000000,
+      "rps": 971861.69,
+      "errors": 0,
+      "server_user_us_per_op": 0.840692,
+      "server_sys_us_per_op": 0.067499,
+      "server_instructions_per_op": 6537.55
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "get",
+      "server": "redix",
+      "trial": 3,
+      "timed_ops": 3000000,
+      "rps": 6222943.16,
+      "errors": 0,
+      "server_user_us_per_op": 0.040656,
+      "server_sys_us_per_op": 0.035567,
+      "server_instructions_per_op": 400.95
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "set",
+      "server": "redis",
+      "trial": 3,
+      "timed_ops": 3000000,
+      "rps": 752838.96,
+      "errors": 0,
+      "server_user_us_per_op": 1.157083,
+      "server_sys_us_per_op": 0.071076,
+      "server_instructions_per_op": 10172.37
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "set",
+      "server": "redix",
+      "trial": 3,
+      "timed_ops": 3000000,
+      "rps": 5743275.58,
+      "errors": 0,
+      "server_user_us_per_op": 0.053216,
+      "server_sys_us_per_op": 0.036508,
+      "server_instructions_per_op": 401.62
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "mixed",
+      "server": "redis",
+      "trial": 3,
+      "timed_ops": 3000000,
+      "rps": 844989.97,
+      "errors": 0,
+      "server_user_us_per_op": 0.922098,
+      "server_sys_us_per_op": 0.067761,
+      "server_instructions_per_op": 7240.14
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "mixed",
+      "server": "redix",
+      "trial": 3,
+      "timed_ops": 3000000,
+      "rps": 4798241.92,
+      "errors": 0,
+      "server_user_us_per_op": 0.056729,
+      "server_sys_us_per_op": 0.043048,
+      "server_instructions_per_op": 389.9
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "get",
+      "server": "redis",
+      "trial": 3,
+      "timed_ops": 3000000,
+      "rps": 708935.28,
+      "errors": 0,
+      "server_user_us_per_op": 0.947122,
+      "server_sys_us_per_op": 0.42466,
+      "server_instructions_per_op": 8228.1
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "get",
+      "server": "redix",
+      "trial": 3,
+      "timed_ops": 3000000,
+      "rps": 2648934.11,
+      "errors": 0,
+      "server_user_us_per_op": 0.149835,
+      "server_sys_us_per_op": 0.576426,
+      "server_instructions_per_op": 1851.72
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "set",
+      "server": "redis",
+      "trial": 3,
+      "timed_ops": 3000000,
+      "rps": 523154.29,
+      "errors": 0,
+      "server_user_us_per_op": 1.421309,
+      "server_sys_us_per_op": 0.448773,
+      "server_instructions_per_op": 11711.23
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "set",
+      "server": "redix",
+      "trial": 3,
+      "timed_ops": 3000000,
+      "rps": 2655015.28,
+      "errors": 0,
+      "server_user_us_per_op": 0.185024,
+      "server_sys_us_per_op": 0.569156,
+      "server_instructions_per_op": 1862.58
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "mixed",
+      "server": "redis",
+      "trial": 3,
+      "timed_ops": 3000000,
+      "rps": 660775.49,
+      "errors": 0,
+      "server_user_us_per_op": 1.053539,
+      "server_sys_us_per_op": 0.425126,
+      "server_instructions_per_op": 8837.66
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "mixed",
+      "server": "redix",
+      "trial": 3,
+      "timed_ops": 3000000,
+      "rps": 2505713.03,
+      "errors": 0,
+      "server_user_us_per_op": 0.173755,
+      "server_sys_us_per_op": 0.632855,
+      "server_instructions_per_op": 1863.26
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "get",
+      "server": "redix",
+      "trial": 4,
+      "timed_ops": 3000000,
+      "rps": 5463664.81,
+      "errors": 0,
+      "server_user_us_per_op": 0.045751,
+      "server_sys_us_per_op": 0.041442,
+      "server_instructions_per_op": 401.31
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "get",
+      "server": "redis",
+      "trial": 4,
+      "timed_ops": 3000000,
+      "rps": 1162532.96,
+      "errors": 0,
+      "server_user_us_per_op": 0.713644,
+      "server_sys_us_per_op": 0.053688,
+      "server_instructions_per_op": 6529.35
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "set",
+      "server": "redix",
+      "trial": 4,
+      "timed_ops": 3000000,
+      "rps": 6152218.18,
+      "errors": 0,
+      "server_user_us_per_op": 0.04921,
+      "server_sys_us_per_op": 0.034543,
+      "server_instructions_per_op": 401.67
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "set",
+      "server": "redis",
+      "trial": 4,
+      "timed_ops": 3000000,
+      "rps": 645047.26,
+      "errors": 0,
+      "server_user_us_per_op": 1.323698,
+      "server_sys_us_per_op": 0.088315,
+      "server_instructions_per_op": 10207.41
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "mixed",
+      "server": "redix",
+      "trial": 4,
+      "timed_ops": 3000000,
+      "rps": 6311032.95,
+      "errors": 0,
+      "server_user_us_per_op": 0.045336,
+      "server_sys_us_per_op": 0.032094,
+      "server_instructions_per_op": 389.06
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "mixed",
+      "server": "redis",
+      "trial": 4,
+      "timed_ops": 3000000,
+      "rps": 930099.03,
+      "errors": 0,
+      "server_user_us_per_op": 0.892312,
+      "server_sys_us_per_op": 0.05907,
+      "server_instructions_per_op": 7223.73
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "get",
+      "server": "redix",
+      "trial": 4,
+      "timed_ops": 3000000,
+      "rps": 2664729.11,
+      "errors": 0,
+      "server_user_us_per_op": 0.146617,
+      "server_sys_us_per_op": 0.541657,
+      "server_instructions_per_op": 1836.46
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "get",
+      "server": "redis",
+      "trial": 4,
+      "timed_ops": 3000000,
+      "rps": 730020.61,
+      "errors": 0,
+      "server_user_us_per_op": 0.955299,
+      "server_sys_us_per_op": 0.413592,
+      "server_instructions_per_op": 8307.24
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "set",
+      "server": "redix",
+      "trial": 4,
+      "timed_ops": 3000000,
+      "rps": 2695921.61,
+      "errors": 0,
+      "server_user_us_per_op": 0.181191,
+      "server_sys_us_per_op": 0.531884,
+      "server_instructions_per_op": 1850.85
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "set",
+      "server": "redis",
+      "trial": 4,
+      "timed_ops": 3000000,
+      "rps": 573638.01,
+      "errors": 0,
+      "server_user_us_per_op": 1.331597,
+      "server_sys_us_per_op": 0.409883,
+      "server_instructions_per_op": 11650.03
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "mixed",
+      "server": "redix",
+      "trial": 4,
+      "timed_ops": 3000000,
+      "rps": 2610036.98,
+      "errors": 0,
+      "server_user_us_per_op": 0.16053,
+      "server_sys_us_per_op": 0.562269,
+      "server_instructions_per_op": 1847.05
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "mixed",
+      "server": "redis",
+      "trial": 4,
+      "timed_ops": 3000000,
+      "rps": 661945.82,
+      "errors": 0,
+      "server_user_us_per_op": 1.073651,
+      "server_sys_us_per_op": 0.434926,
+      "server_instructions_per_op": 8846.06
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "get",
+      "server": "redis",
+      "trial": 5,
+      "timed_ops": 3000000,
+      "rps": 1133178.29,
+      "errors": 0,
+      "server_user_us_per_op": 0.731808,
+      "server_sys_us_per_op": 0.054192,
+      "server_instructions_per_op": 6711.38
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "get",
+      "server": "redix",
+      "trial": 5,
+      "timed_ops": 3000000,
+      "rps": 6553194.46,
+      "errors": 0,
+      "server_user_us_per_op": 0.039393,
+      "server_sys_us_per_op": 0.033528,
+      "server_instructions_per_op": 400.94
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "set",
+      "server": "redis",
+      "trial": 5,
+      "timed_ops": 3000000,
+      "rps": 721159.05,
+      "errors": 0,
+      "server_user_us_per_op": 1.201919,
+      "server_sys_us_per_op": 0.076745,
+      "server_instructions_per_op": 10173.96
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "set",
+      "server": "redix",
+      "trial": 5,
+      "timed_ops": 3000000,
+      "rps": 5795477.6,
+      "errors": 0,
+      "server_user_us_per_op": 0.052703,
+      "server_sys_us_per_op": 0.037028,
+      "server_instructions_per_op": 401.71
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "mixed",
+      "server": "redis",
+      "trial": 5,
+      "timed_ops": 3000000,
+      "rps": 999952.67,
+      "errors": 0,
+      "server_user_us_per_op": 0.837349,
+      "server_sys_us_per_op": 0.053577,
+      "server_instructions_per_op": 7229.18
+    },
+    {
+      "configuration": "1c-P256",
+      "workload": "mixed",
+      "server": "redix",
+      "trial": 5,
+      "timed_ops": 3000000,
+      "rps": 5143609.58,
+      "errors": 0,
+      "server_user_us_per_op": 0.053397,
+      "server_sys_us_per_op": 0.039994,
+      "server_instructions_per_op": 389.47
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "get",
+      "server": "redis",
+      "trial": 5,
+      "timed_ops": 3000000,
+      "rps": 706356.19,
+      "errors": 0,
+      "server_user_us_per_op": 0.983847,
+      "server_sys_us_per_op": 0.429939,
+      "server_instructions_per_op": 8368.46
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "get",
+      "server": "redix",
+      "trial": 5,
+      "timed_ops": 3000000,
+      "rps": 2485433.29,
+      "errors": 0,
+      "server_user_us_per_op": 0.159592,
+      "server_sys_us_per_op": 0.613571,
+      "server_instructions_per_op": 1849.78
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "set",
+      "server": "redis",
+      "trial": 5,
+      "timed_ops": 3000000,
+      "rps": 579113.24,
+      "errors": 0,
+      "server_user_us_per_op": 1.319974,
+      "server_sys_us_per_op": 0.406128,
+      "server_instructions_per_op": 11632.07
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "set",
+      "server": "redix",
+      "trial": 5,
+      "timed_ops": 3000000,
+      "rps": 2740842.39,
+      "errors": 0,
+      "server_user_us_per_op": 0.177887,
+      "server_sys_us_per_op": 0.522209,
+      "server_instructions_per_op": 1849.86
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "mixed",
+      "server": "redis",
+      "trial": 5,
+      "timed_ops": 3000000,
+      "rps": 707947.39,
+      "errors": 0,
+      "server_user_us_per_op": 1.00643,
+      "server_sys_us_per_op": 0.405436,
+      "server_instructions_per_op": 8795.47
+    },
+    {
+      "configuration": "16c-P16",
+      "workload": "mixed",
+      "server": "redix",
+      "trial": 5,
+      "timed_ops": 3000000,
+      "rps": 2611750.26,
+      "errors": 0,
+      "server_user_us_per_op": 0.163926,
+      "server_sys_us_per_op": 0.586893,
+      "server_instructions_per_op": 1856.19
+    }
+  ]
+}

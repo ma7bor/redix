@@ -48,6 +48,15 @@ This run was conducted under sustained background load. On this host, a no-op lo
 - Configurations: `1c-P256` and `16c-P16`; Redis vs Redix medians: 1c-P256 GET 6.18M vs 1.20M (5.14×), SET 6.49M vs 0.84M (7.73×), Mixed 4.69M vs 0.87M (5.38×); 16c-P16 GET 2.48M vs 0.69M (3.61×), SET 2.64M vs 0.57M (4.67×), Mixed 2.45M vs 0.64M (3.83×)
 - Files: `2026-12-20-redis-vs-redix.json`, `2026-12-20-redis-vs-redix.csv`, `2026-12-20-redis-vs-redix.txt`
 
+## 2026-12-23 Redis vs Redix
+
+- Run date: **23 December 2026** (`2026-12-23T16:00:47Z` UTC, local `2026-12-23T18:00:47+0200`); host: Intel Core i9-9880H (8 physical / 16 logical cores), 16 GB RAM, macOS 15.7.5; host load at start `3.54 4.69 5.45`
+- Redis: `/usr/local/bin/redis-server` 7.4.7 (`--bind 127.0.0.1 --port PORT --dir TMP --save '' --appendonly no`)
+- Redix: `rr-node --port PORT --shards 16`, release `lto = "fat"`, `codegen-units = 1`; commit `9a5a05ad6a21ed3fa63427a2a9e2bf8d56428435`; binary SHA-256 `9951a2f7d1ce3a3e3856c0be64542b9476959507baee20bcfc960e18c199594f`
+- Protocol: validated C loopback client, 1,024 keys, 64-byte values, memory-only, legacy clock; 5 alternating paired trials of 3,000,000 timed operations per `(configuration, workload)`; zero reply errors
+- Medians: 1c-P256 GET 6.22M vs 1.13M (5.49×), SET 6.15M vs 0.72M (8.53×), Mixed 5.61M vs 0.93M (6.03×); 16c-P16 GET 2.65M vs 0.71M (3.74×), SET 2.66M vs 0.57M (4.63×), Mixed 2.61M vs 0.66M (3.94×)
+- Files: `2026-12-23-redis-vs-redix.json` (medians, and every raw trial under `raw_trials`), `2026-12-23-redis-vs-redix.csv` (raw trials)
+
 ## 2026-12-23 I/O
 
 - Run date: **23 December 2026** (local `2026-12-23T17:21:10+0200`); host: Intel Core i9-9880H (8 physical / 16 logical cores), 16 GB RAM, macOS 15.7.5; host load at start `3.72 5.16 4.93`

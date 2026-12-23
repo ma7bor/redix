@@ -4,6 +4,32 @@
 
 ## Results
 
+Benchmarks conducted on **23 December 2026** under sustained background load on an Intel Core i9-9880H workstation (8 physical cores / 16 threads, 16 GB RAM, macOS 15.7.5, `rustc 1.97.1`), using a validated C pipeline client against Redis 7.4.7 and Redix 1.0.1. Builds used the release profile (`lto = "fat"`, `codegen-units = 1`); Redix ran with `--shards 16`, legacy clock, memory-only storage, and no journal/AOF/RDB. Each workload used 64-byte values, 1,024 preloaded keys, and 5 alternating paired trials of 3,000,000 timed operations per configuration and workload; host load at start was `3.54 4.69 5.45`. Figures are medians; every reply was validated and all runs reported zero errors.
+
+| Operation | Clients | Pipeline | Redis 7.4.7 requests/s | Redix 1.0.1 requests/s | Redix ratio |
+|---|---:|---:|---:|---:|---:|
+| GET | 1 | 256 | 1,133,178 | 6,222,943 | 5.49× |
+| SET | 1 | 256 | 721,159 | 6,152,218 | 8.53× |
+| 80/20 mixed | 1 | 256 | 930,099 | 5,606,292 | 6.03× |
+| GET | 16 | 16 | 708,935 | 2,648,934 | 3.74× |
+| SET | 16 | 16 | 573,638 | 2,655,015 | 4.63× |
+| 80/20 mixed | 16 | 16 | 661,946 | 2,610,037 | 3.94× |
+
+### Server CPU per operation
+
+| Operation | Clients | Pipeline | Redis user µs/op | Redis sys µs/op | Redix user µs/op | Redix sys µs/op |
+|---|---:|---:|---:|---:|---:|---:|
+| GET | 1 | 256 | 0.732 | 0.054 | 0.041 | 0.036 |
+| SET | 1 | 256 | 1.202 | 0.077 | 0.050 | 0.035 |
+| 80/20 mixed | 1 | 256 | 0.892 | 0.059 | 0.050 | 0.036 |
+| GET | 16 | 16 | 0.955 | 0.425 | 0.150 | 0.576 |
+| SET | 16 | 16 | 1.332 | 0.410 | 0.185 | 0.569 |
+| 80/20 mixed | 16 | 16 | 1.054 | 0.425 | 0.164 | 0.587 |
+
+Redix performs **6.4–24.0× less server user-space work per operation** across the `16c-P16` and `1c-P256` configurations. On this host, a no-op loopback responder measured roughly 2.45–2.55M req/s under the 16c-P16 protocol and roughly 4.9–6.8M req/s under the 1c-P256 protocol. The 16c-P16 Redix results are at the local loopback ceiling, and the 1c-P256 results approach their separate single-connection ceiling. On a faster client/host the lower server CPU per operation leaves headroom for larger wall-clock ratios.
+
+### 20 December 2026 run
+
 Benchmarks conducted on **20 December 2026** under sustained background load on an Intel Core i9-9880H workstation (8 physical cores / 16 threads, 16 GB RAM, macOS 15.7.5, `rustc 1.97.1`), using a validated C pipeline client against Redis 7.4.7 and Redix 1.0.1. Builds used the release profile (`lto = "fat"`, `codegen-units = 1`); Redix ran with `--shards 16`, legacy clock, memory-only storage, and no journal/AOF/RDB. Each workload used 64-byte values, 1,024 preloaded keys, and 5 alternating paired trials of 3,000,000 timed operations per configuration and workload; host load at start was `5.86 6.41 5.69`. Figures are medians; every reply was validated and all runs reported zero errors.
 
 | Operation | Clients | Pipeline | Redis 7.4.7 requests/s | Redix 1.0.1 requests/s | Redix ratio |
@@ -15,7 +41,7 @@ Benchmarks conducted on **20 December 2026** under sustained background load on 
 | SET | 16 | 16 | 565,433 | 2,639,778 | 4.67× |
 | 80/20 mixed | 16 | 16 | 640,039 | 2,448,692 | 3.83× |
 
-### Server CPU per operation
+#### Server CPU per operation
 
 | Operation | Clients | Pipeline | Redis user µs/op | Redis sys µs/op | Redix user µs/op | Redix sys µs/op |
 |---|---:|---:|---:|---:|---:|---:|
@@ -85,6 +111,7 @@ python3 tools/io_benchmark.py --redis /usr/local/bin/redis-server \
 - [benchmark_client.c](../../tools/benchmark_client.c) and [bulk_read_client.c](../../tools/bulk_read_client.c) — validated C clients used for the saved run.
 - [2026-12-20-fastpath.json](../benchmarks/2026-12-20-fastpath.json), [CSV](../benchmarks/2026-12-20-fastpath.csv), [TXT](../benchmarks/2026-12-20-fastpath.txt) — frozen fast-path canary-vs-current paired run.
 - [2026-12-20-redis-vs-redix.json](../benchmarks/2026-12-20-redis-vs-redix.json), [CSV](../benchmarks/2026-12-20-redis-vs-redix.csv), [TXT](../benchmarks/2026-12-20-redis-vs-redix.txt) — frozen fast-path Redis-vs-Redix paired run.
+- [2026-12-23-redis-vs-redix.json](../benchmarks/2026-12-23-redis-vs-redix.json), [CSV](../benchmarks/2026-12-23-redis-vs-redix.csv) — Redis-vs-Redix paired run with every raw trial.
 - [2026-12-23-io.json](../benchmarks/2026-12-23-io.json) — I/O run: every raw trial, medians, system calls and CPU per operation.
 - [io_benchmark.py](../../tools/io_benchmark.py) and [io_client.c](../../tools/io_client.c) — the I/O suite and its validated client.
 

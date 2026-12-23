@@ -80,7 +80,7 @@ Redix is a single-binary Redis-compatible server. It speaks RESP2 and RESP3, per
 
 Every subsystem is tested against Redis: protocols, persistence, replication, Cluster, Sentinel, ACL, Functions, modules, and bounded-clock behavior.
 
-## Screenshots
+## Redix at a glance
 
 <table>
   <tr>
@@ -136,8 +136,27 @@ Add Redix next to your current servers, compare it under real traffic, and move 
 ## Benchmarks
 
 <p align="center">
-  <img src="docs/assets/repo/benchmarks-live.svg" alt="Animated benchmark illustration with requests flowing into Redix and throughput bars rising" width="100%">
+  <img src="docs/assets/repo/benchmarks-2026-12-23.svg" alt="Animated benchmark illustration with requests flowing into Redix and throughput bars rising" width="100%">
 </p>
+
+Benchmarks conducted on **23 December 2026** under sustained background load on an Intel Core i9-9880H workstation (8 physical cores / 16 threads, 16 GB RAM, macOS 15.7.5) using a validated C pipeline client, 64-byte values over loopback TCP, with release builds (`lto = "fat"`, `codegen-units = 1`) and Redix at `--shards 16`. Figures are median requests per second across 5 alternating paired trials of 3,000,000 timed operations per configuration and workload; host load at start was `3.54 4.69 5.45`.
+
+| Configuration | Workload | Redis 7.4.7 | Redix 1.0.1 | Ratio |
+|---|---|---:|---:|---:|
+| 1c-P256 | GET | 1,133,178 | 6,222,943 | **5.49×** |
+| 1c-P256 | SET | 721,159 | 6,152,218 | **8.53×** |
+| 1c-P256 | 80/20 mixed | 930,099 | 5,606,292 | **6.03×** |
+| 16c-P16 | GET | 708,935 | 2,648,934 | **3.74×** |
+| 16c-P16 | SET | 573,638 | 2,655,015 | **4.63×** |
+| 16c-P16 | 80/20 mixed | 661,946 | 2,610,037 | **3.94×** |
+
+Every benchmark reply was validated by the client with **zero validation failures**. Server user CPU per operation was **0.041 µs GET / 0.050 µs SET** for Redix at 1c-P256 versus **0.732 µs / 1.202 µs** for Redis; at 16c-P16 it was **0.150 µs GET / 0.185 µs SET** for Redix versus **0.955 µs / 1.332 µs** for Redis. On this host, a no-op loopback responder measured roughly 2.45–2.55M req/s under the 16c-P16 protocol and roughly 4.9–6.8M req/s under the 1c-P256 protocol. The 16c-P16 Redix results are at the local loopback ceiling, and the 1c-P256 results approach their separate single-connection ceiling.
+
+For large reads, values ≥16 KiB use a zero-copy vectored write path: 1 MiB GET measured **3.38–5.84 GB/s** for Redix versus **2.24–3.08 GB/s** for Redis (**1.46–2.04×**).
+
+Benchmark data: 23 December Redis comparison [JSON](docs/benchmarks/2026-12-23-redis-vs-redix.json) · [CSV](docs/benchmarks/2026-12-23-redis-vs-redix.csv); 20 December Redis comparison [JSON](docs/benchmarks/2026-12-20-redis-vs-redix.json) · [CSV](docs/benchmarks/2026-12-20-redis-vs-redix.csv) · [TXT](docs/benchmarks/2026-12-20-redis-vs-redix.txt); canary-vs-current fast-path pair [JSON](docs/benchmarks/2026-12-20-fastpath.json) · [CSV](docs/benchmarks/2026-12-20-fastpath.csv) · [TXT](docs/benchmarks/2026-12-20-fastpath.txt); original saved run [JSON](docs/benchmarks/2026-12-20.json) · [64-byte CSV](docs/benchmarks/2026-12-20.csv) · [large-read CSV](docs/benchmarks/2026-12-20-large-read.csv). Benchmark client sources: [benchmark_client.c](tools/benchmark_client.c), [bulk_read_client.c](tools/bulk_read_client.c).
+
+### 20 December 2026 run
 
 Benchmarks conducted on **20 December 2026** under sustained background load on an Intel Core i9-9880H workstation (8 physical cores / 16 threads, 16 GB RAM, macOS 15.7.5) using a validated C pipeline client, 64-byte values over loopback TCP, with release builds (`lto = "fat"`, `codegen-units = 1`) and Redix at `--shards 16`. Figures are median requests per second across 5 alternating paired trials of 3,000,000 timed operations per configuration and workload; host load at start was `5.86 6.41 5.69`.
 
@@ -149,12 +168,6 @@ Benchmarks conducted on **20 December 2026** under sustained background load on 
 | 16c-P16 | GET | 687,126 | 2,478,180 | **3.61×** |
 | 16c-P16 | SET | 565,433 | 2,639,778 | **4.67×** |
 | 16c-P16 | 80/20 mixed | 640,039 | 2,448,692 | **3.83×** |
-
-Every benchmark reply was validated by the client with **zero validation failures**. Server user CPU per operation was **0.047 µs GET / 0.050 µs SET** for Redix at 1c-P256 versus **0.700 µs / 1.053 µs** for Redis; at 16c-P16 it was **0.193 µs GET / 0.207 µs SET** for Redix versus **0.990 µs / 1.347 µs** for Redis. On this host, a no-op loopback responder measured roughly 2.45–2.55M req/s under the 16c-P16 protocol and roughly 4.9–6.8M req/s under the 1c-P256 protocol. The 16c-P16 Redix results are at the local loopback ceiling, and the 1c-P256 results approach their separate single-connection ceiling.
-
-For large reads, values ≥16 KiB use a zero-copy vectored write path: 1 MiB GET measured **3.38–5.84 GB/s** for Redix versus **2.24–3.08 GB/s** for Redis (**1.46–2.04×**).
-
-Benchmark data: revised Redis comparison [JSON](docs/benchmarks/2026-12-20-redis-vs-redix.json) · [CSV](docs/benchmarks/2026-12-20-redis-vs-redix.csv) · [TXT](docs/benchmarks/2026-12-20-redis-vs-redix.txt); canary-vs-current fast-path pair [JSON](docs/benchmarks/2026-12-20-fastpath.json) · [CSV](docs/benchmarks/2026-12-20-fastpath.csv) · [TXT](docs/benchmarks/2026-12-20-fastpath.txt); original saved run [JSON](docs/benchmarks/2026-12-20.json) · [64-byte CSV](docs/benchmarks/2026-12-20.csv) · [large-read CSV](docs/benchmarks/2026-12-20-large-read.csv). Benchmark client sources: [benchmark_client.c](tools/benchmark_client.c), [bulk_read_client.c](tools/bulk_read_client.c).
 
 ### I/O
 

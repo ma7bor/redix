@@ -5,6 +5,7 @@ All notable changes to Redix are recorded in this file. The format follows Keep 
 ## [Unreleased]
 
 ### Added
+- Redis comparison of 23 December 2026: 1c-P256 GET 6,222,943 req/s (5.49×), SET 6,152,218 req/s (8.53×) and 80/20 mixed 5,606,292 req/s (6.03×), with raw trials in `docs/benchmarks/2026-12-23-redis-vs-redix.json`.
 - I/O benchmark against Redis covering payload throughput, durable writes, system calls and CPU per operation, with raw trials in `docs/benchmarks/2026-12-23-io.json`.
 
 ### Changed
