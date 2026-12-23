@@ -6,7 +6,25 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     thread,
+    time::Duration,
 };
+
+/// Pause after a failed accept, so running out of file descriptors does not spin.
+const ACCEPT_RETRY: Duration = Duration::from_millis(10);
+
+/// The accepted socket, or `None` after an error the listener can outlive.
+pub(crate) fn accepted(entry: io::Result<TcpStream>) -> Option<TcpStream> {
+    match entry {
+        Ok(socket) => Some(socket),
+        Err(e) => {
+            // An aborted connection has left the queue, so the next accept can run now.
+            if e.kind() != io::ErrorKind::ConnectionAborted {
+                thread::sleep(ACCEPT_RETRY);
+            }
+            None
+        }
+    }
+}
 
 pub(crate) const SPAWN_ERR_REPLY: &[u8] = b"-ERR unable to spawn client thread\r\n";
 
@@ -77,7 +95,7 @@ mod tests {
     use rustls::{
         ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::CertificateDer,
     };
-    use std::{fs, io::Read, net::TcpListener, path::Path, sync::Mutex, time::Duration};
+    use std::{fs, io::Read, net::TcpListener, path::Path, sync::Mutex};
 
     const CERT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test-only-cert.pem");
     const KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test-only-key.pem");
@@ -178,6 +196,54 @@ mod tests {
         for handle in joined {
             handle.join().unwrap();
         }
+        assert_eq!(live.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn accept_loops_outlive_accept_errors() {
+        let failures = || {
+            [
+                io::Error::from_raw_os_error(24), // EMFILE on Linux and macOS
+                io::ErrorKind::ConnectionAborted.into(),
+            ]
+            .into_iter()
+            .map(Err)
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let live = Arc::new(AtomicUsize::new(0));
+        let server_live = live.clone();
+        let server = thread::spawn(move || {
+            crate::accept_loop(
+                failures().chain(listener.incoming().take(1)),
+                Arc::new(AtomicUsize::new(1)),
+                server_live,
+                |_| Echo,
+                &mut ThreadSpawner,
+            )
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(PING_QUIT).unwrap();
+        let mut got = vec![0; PING_QUIT.len()];
+        client.read_exact(&mut got).unwrap();
+        assert_eq!(got, PING_QUIT);
+        assert!(server.join().unwrap().is_ok());
+
+        let config =
+            crate::tls::server_config(Path::new(CERT), Path::new(KEY), None, false).unwrap();
+        let live = Arc::new(AtomicUsize::new(0));
+        let result = crate::tls::accept_tls_loop(
+            failures(),
+            config,
+            Arc::new(AtomicUsize::new(1)),
+            live.clone(),
+            |_| Echo,
+            &mut ThreadSpawner,
+        );
+        assert!(result.is_ok());
         assert_eq!(live.load(Ordering::Acquire), 0);
     }
 

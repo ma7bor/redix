@@ -1,6 +1,6 @@
 use super::{
     Client,
-    accept::{LiveGuard, PendingClient, Spawner, ThreadSpawner},
+    accept::{LiveGuard, PendingClient, Spawner, ThreadSpawner, accepted},
 };
 use rr_kernel::{Reply, SocketIo, socket_io};
 use rr_resp::Protocol;
@@ -257,7 +257,9 @@ pub(crate) fn accept_tls_loop<C: Client + Send + 'static>(
     spawner: &mut impl Spawner,
 ) -> io::Result<()> {
     for (id, entry) in incoming.enumerate() {
-        let socket = entry?;
+        let Some(socket) = accepted(entry) else {
+            continue;
+        };
         if live.load(Ordering::Acquire) >= max_clients.load(Ordering::Acquire) {
             continue;
         }

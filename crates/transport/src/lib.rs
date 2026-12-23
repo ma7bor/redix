@@ -2,7 +2,7 @@ use rr_kernel::{Args, Reply, SocketIo, socket_io};
 use rr_resp::{Protocol, SmallFrame, write};
 mod accept;
 mod tls;
-use accept::{LiveGuard, PendingClient, SPAWN_ERR_REPLY, Spawner, ThreadSpawner};
+use accept::{LiveGuard, PendingClient, SPAWN_ERR_REPLY, Spawner, ThreadSpawner, accepted};
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
@@ -670,7 +670,9 @@ pub(crate) fn accept_loop<C: Client + Send + 'static>(
     spawner: &mut impl Spawner,
 ) -> io::Result<()> {
     for (id, entry) in incoming.enumerate() {
-        let mut socket = entry?;
+        let Some(mut socket) = accepted(entry) else {
+            continue;
+        };
         let current = live.load(Ordering::Acquire);
         if current >= max_clients.load(Ordering::Acquire) {
             let _ = socket.write_all(b"-ERR max number of clients reached\r\n");

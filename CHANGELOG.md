@@ -4,6 +4,9 @@ All notable changes to Redix are recorded in this file. The format follows Keep 
 
 ## [Unreleased]
 
+### Fixed
+- The server keeps running when it cannot start a client thread or accept a connection, for example at the system's thread or file limit. Either failure used to stop the whole process.
+
 ## [1.0.1] - 2026-12-23
 
 ### Added
