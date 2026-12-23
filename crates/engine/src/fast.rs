@@ -8,6 +8,11 @@ pub enum FastRead<'a> {
     SharedString(Arc<SharedBulk>),
     WrongType,
 }
+pub enum FastReadCold {
+    Missing,
+    SharedString(Arc<SharedBulk>),
+    WrongType,
+}
 pub const READ_BLOCK: u8 = 1;
 pub const WRITE_BLOCK: u8 = 2;
 
@@ -74,23 +79,28 @@ fn is_expired(engine: &Engine, deadline: i64) -> bool {
 }
 
 #[inline(always)]
-fn eval_fast_lookup<'a>(engine: &Engine, lookup: rr_keyspace::FastLookup<'a>) -> FastRead<'a> {
+fn dispatch_fast_lookup<'a, R>(
+    engine: &Engine,
+    lookup: rr_keyspace::FastLookup<'a>,
+    on_string: impl FnOnce(&'a [u8]) -> R,
+    on_cold: impl FnOnce(FastReadCold) -> R,
+) -> R {
     match lookup {
-        rr_keyspace::FastLookup::Missing => FastRead::Missing,
+        rr_keyspace::FastLookup::Missing => on_cold(FastReadCold::Missing),
         rr_keyspace::FastLookup::PlainInline(entry) => match &entry.data {
-            rr_keyspace::Data::String(value) => FastRead::String(value.as_slice()),
-            _ => FastRead::WrongType,
+            rr_keyspace::Data::String(value) => on_string(value.as_slice()),
+            _ => on_cold(FastReadCold::WrongType),
         },
         rr_keyspace::FastLookup::Inline(entry) => {
             if entry
                 .deadline
                 .is_some_and(|deadline| is_expired(engine, deadline))
             {
-                FastRead::Missing
+                on_cold(FastReadCold::Missing)
             } else {
                 match &entry.data {
-                    rr_keyspace::Data::String(value) => FastRead::String(value.as_slice()),
-                    _ => FastRead::WrongType,
+                    rr_keyspace::Data::String(value) => on_string(value.as_slice()),
+                    _ => on_cold(FastReadCold::WrongType),
                 }
             }
         }
@@ -99,18 +109,18 @@ fn eval_fast_lookup<'a>(engine: &Engine, lookup: rr_keyspace::FastLookup<'a>) ->
                 .deadline
                 .is_some_and(|deadline| is_expired(engine, deadline))
             {
-                FastRead::Missing
+                on_cold(FastReadCold::Missing)
             } else {
                 match &entry.data {
                     rr_keyspace::Data::String(value) => {
                         let bytes = value.as_slice();
                         if bytes.len() >= rr_kernel::SHARED_REPLY_MIN {
-                            FastRead::SharedString(entry.clone())
+                            on_cold(FastReadCold::SharedString(entry.clone()))
                         } else {
-                            FastRead::String(bytes)
+                            on_string(bytes)
                         }
                     }
-                    _ => FastRead::WrongType,
+                    _ => on_cold(FastReadCold::WrongType),
                 }
             }
         }
@@ -156,8 +166,39 @@ impl Connection {
         let shards = &*self.engine.shards;
         let shard = owner_hash(hash, shards.len());
         let guard = shards[shard].read_guard();
-        let result = eval_fast_lookup(&self.engine, guard.fast_get_hashed(db, key, hash));
-        Some(f(result))
+        let read = dispatch_fast_lookup(
+            &self.engine,
+            guard.fast_get_hashed(db, key, hash),
+            FastRead::String,
+            |cold| match cold {
+                FastReadCold::Missing => FastRead::Missing,
+                FastReadCold::SharedString(entry) => FastRead::SharedString(entry),
+                FastReadCold::WrongType => FastRead::WrongType,
+            },
+        );
+        Some(f(read))
+    }
+    #[inline(always)]
+    pub fn try_fast_get_with_seed_prechecked(
+        &self,
+        db: u8,
+        key: &[u8],
+        seed: u64,
+        on_string: impl FnOnce(&[u8]),
+    ) -> Option<FastReadCold> {
+        let hash = rr_kernel::key_hash_with_seed(seed, db, key);
+        let shards = &*self.engine.shards;
+        let shard = owner_hash(hash, shards.len());
+        let guard = shards[shard].read_guard();
+        dispatch_fast_lookup(
+            &self.engine,
+            guard.fast_get_hashed(db, key, hash),
+            |value| {
+                on_string(value);
+                None
+            },
+            Some,
+        )
     }
     /// Borrowed single-key overwrite for unconditional plain SET. Returns
     /// `false` without touching state when the full reserved/journal path is

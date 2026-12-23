@@ -142,21 +142,36 @@ impl Watch {
         self.0.load(Ordering::Acquire) || self.1.is_some_and(|d| d < now)
     }
 }
+#[derive(Default)]
+struct StoreCold {
+    watches: HashMap<Id, Weak<AtomicBool>>,
+    deadlines: BTreeSet<(i64, Id)>,
+}
+
 // Keep the only per-overwrite counter first so it shares the shard's cache
-// line with the RwLock and table header instead of dirtying a second line on SET.
+// line with the RwLock and table header; box cold watch/deadline collections
+// so Store fits in a single 64-byte line and Shard stays exactly 128 bytes.
 #[repr(C)]
 #[derive(Default)]
 pub struct Store {
     changes: u64,
     values: Page,
-    has_watches: bool,
-    watches: HashMap<Id, Weak<AtomicBool>>,
-    deadlines: BTreeSet<(i64, Id)>,
+    cold: Option<Box<StoreCold>>,
 }
 
 const _: () = assert!(std::mem::offset_of!(Store, changes) == 0);
+const _: () = assert!(std::mem::size_of::<Store>() <= 64);
 
 impl Store {
+    fn maybe_free_cold(&mut self) {
+        if self
+            .cold
+            .as_ref()
+            .is_some_and(|c| c.watches.is_empty() && c.deadlines.is_empty())
+        {
+            self.cold = None;
+        }
+    }
     /// Count committed changes locally under the existing shard write guard.
     #[inline]
     pub fn changes(&self) -> u64 {
@@ -175,21 +190,24 @@ impl Store {
     }
     pub fn watch(&mut self, k: Id, t: i64) -> Watch {
         let deadline = self.get(&k, t).and_then(|x| x.deadline);
-        let slot = self.watches.entry(k).or_default();
+        let cold = self.cold.get_or_insert_with(Default::default);
+        let slot = cold.watches.entry(k).or_default();
         let flag = slot.upgrade().unwrap_or_else(|| {
             let a = Arc::new(AtomicBool::new(false));
             *slot = Arc::downgrade(&a);
             a
         });
-        self.has_watches = true;
         Watch(flag, deadline)
     }
     /// Remove expired keys and return the approximate bytes reclaimed.
     pub fn sweep(&mut self, t: i64) -> u64 {
+        let Some(cold) = self.cold.as_mut() else {
+            return 0;
+        };
         let mut removed = 0u64;
-        while let Some((d, k)) = self.deadlines.pop_first() {
+        while let Some((d, k)) = cold.deadlines.pop_first() {
             if d >= t {
-                self.deadlines.insert((d, k));
+                cold.deadlines.insert((d, k));
                 break;
             }
             let hash = rr_kernel::key_hash(k.0, &k.1);
@@ -197,6 +215,9 @@ impl Store {
                 self.changes = self.changes.wrapping_add(1);
                 removed = removed.saturating_add(entry_bytes(&k.1, entry.as_ref()) as u64);
             }
+        }
+        if removed > 0 {
+            self.maybe_free_cold();
         }
         removed
     }
@@ -253,14 +274,13 @@ impl Store {
             .any(|(_, e)| e.deadline.is_some() || !e.field_ttls.is_empty())
     }
     pub fn needs_sweep(&self) -> bool {
-        !self.deadlines.is_empty()
+        self.cold.as_ref().is_some_and(|c| !c.deadlines.is_empty())
     }
     pub fn replace(&mut self, k: Id, v: Option<Entry>) {
-        if self.has_watches {
-            if let Some(a) = self.watches.remove(&k).and_then(|w| w.upgrade()) {
-                a.store(true, Ordering::Release)
-            }
-            self.has_watches = !self.watches.is_empty();
+        if let Some(cold) = self.cold.as_mut()
+            && let Some(a) = cold.watches.remove(&k).and_then(|w| w.upgrade())
+        {
+            a.store(true, Ordering::Release);
         }
         let hash = rr_kernel::key_hash(k.0, &k.1);
         match v {
@@ -269,16 +289,24 @@ impl Store {
                 let new_deadline = x.deadline;
                 if let Some(pos) = self.values.find(k.0, &k.1, hash) {
                     let slot = self.values.slot_mut(pos);
-                    if let Some(d) = slot.entry.as_ref().deadline {
-                        self.deadlines.remove(&(d, k.clone()));
+                    if let Some(d) = slot.entry.as_ref().deadline
+                        && let Some(cold) = self.cold.as_mut()
+                    {
+                        cold.deadlines.remove(&(d, k.clone()));
                     }
                     slot.entry.replace(x);
                     if let Some(d) = new_deadline {
-                        self.deadlines.insert((d, k));
+                        self.cold
+                            .get_or_insert_with(Default::default)
+                            .deadlines
+                            .insert((d, k));
                     }
                 } else {
                     if let Some(d) = new_deadline {
-                        self.deadlines.insert((d, k.clone()));
+                        self.cold
+                            .get_or_insert_with(Default::default)
+                            .deadlines
+                            .insert((d, k.clone()));
                     }
                     self.values.insert_new_owned(k, EntryRef::new(x), hash);
                 }
@@ -286,17 +314,20 @@ impl Store {
             None => {
                 if let Some(old) = self.values.remove_owned(&k, hash) {
                     self.changes = self.changes.wrapping_add(1);
-                    if let Some(d) = old.as_ref().deadline {
-                        self.deadlines.remove(&(d, k));
+                    if let Some(d) = old.as_ref().deadline
+                        && let Some(cold) = self.cold.as_mut()
+                    {
+                        cold.deadlines.remove(&(d, k));
                     }
                 }
             }
         }
+        self.maybe_free_cold();
     }
     #[inline(always)]
     pub fn replace_string_hashed(&mut self, db: u8, key: &[u8], value: &[u8], hash: u64) {
         self.changes = self.changes.wrapping_add(1);
-        if !self.has_watches
+        if self.cold.is_none()
             && value.len() < rr_kernel::SHARED_REPLY_MIN
             && let Some(slot) = self.values.find_slot_mut(db, key, hash)
             && let EntryRef::Inline { plain: true, entry } = &mut slot.entry
@@ -310,20 +341,24 @@ impl Store {
     #[cold]
     #[inline(never)]
     fn replace_string_hashed_slow(&mut self, db: u8, key: &[u8], value: &[u8], hash: u64) {
-        if self.has_watches {
+        if let Some(cold) = self.cold.as_mut()
+            && !cold.watches.is_empty()
+        {
             let owned = (db, key.to_vec());
-            if let Some(a) = self.watches.remove(&owned).and_then(|w| w.upgrade()) {
+            if let Some(a) = cold.watches.remove(&owned).and_then(|w| w.upgrade()) {
                 a.store(true, Ordering::Release);
             }
-            self.has_watches = !self.watches.is_empty();
         }
         if let Some(pos) = self.values.find(db, key, hash) {
             let slot = self.values.slot_mut(pos);
             let old_deadline = slot.entry.as_ref().deadline;
-            if let Some(d) = old_deadline {
-                self.deadlines.remove(&(d, slot.key.clone()));
+            if let Some(d) = old_deadline
+                && let Some(cold) = self.cold.as_mut()
+            {
+                cold.deadlines.remove(&(d, slot.key.clone()));
             }
             if value.len() < rr_kernel::SHARED_REPLY_MIN && slot.entry.reset_string(value) {
+                self.maybe_free_cold();
                 return;
             }
             slot.entry = EntryRef::new(Entry::new(Data::String(SmallBytes::from(value))));
@@ -334,16 +369,19 @@ impl Store {
                 hash,
             );
         }
+        self.maybe_free_cold();
     }
     pub fn replace_string_fast(&mut self, db: u8, key: &[u8], value: &[u8]) {
         let hash = rr_kernel::key_hash(db, key);
         self.replace_string_hashed(db, key, value, hash);
     }
     pub fn prune(&mut self, k: &Id) {
-        if self.watches.get(k).is_some_and(|w| w.strong_count() == 0) {
-            self.watches.remove(k);
-            self.has_watches = !self.watches.is_empty();
+        if let Some(cold) = self.cold.as_mut()
+            && cold.watches.get(k).is_some_and(|w| w.strong_count() == 0)
+        {
+            cold.watches.remove(k);
         }
+        self.maybe_free_cold();
     }
 }
 
@@ -504,12 +542,11 @@ impl Page {
             match &slot.entry {
                 EntryRef::Empty => return None,
                 EntryRef::Deleted => {}
-                EntryRef::Inline { .. } | EntryRef::Shared(_)
-                    if slot.key.0 == db && slot_key_eq(slot, key) =>
-                {
-                    break i;
+                _ => {
+                    if slot.key.0 == db && slot_key_eq(slot, key) {
+                        break i;
+                    }
                 }
-                _ => {}
             }
             i = (i + 1) & mask;
         };
@@ -527,12 +564,11 @@ impl Page {
             match &slot.entry {
                 EntryRef::Empty => return None,
                 EntryRef::Deleted => {}
-                EntryRef::Inline { .. } | EntryRef::Shared(_)
-                    if slot.key.0 == db && slot_key_eq(slot, key) =>
-                {
-                    return Some(i);
+                _ => {
+                    if slot.key.0 == db && slot_key_eq(slot, key) {
+                        return Some(i);
+                    }
                 }
-                _ => {}
             }
             i = (i + 1) & mask;
         }
@@ -554,12 +590,11 @@ impl Page {
             match &slot.entry {
                 EntryRef::Empty => return None,
                 EntryRef::Deleted => {}
-                EntryRef::Inline { .. } | EntryRef::Shared(_)
-                    if slot.key.0 == db && slot_key_eq(slot, key) =>
-                {
-                    return Some(slot);
+                _ => {
+                    if slot.key.0 == db && slot_key_eq(slot, key) {
+                        return Some(slot);
+                    }
                 }
-                _ => {}
             }
             i = (i + 1) & mask;
         }

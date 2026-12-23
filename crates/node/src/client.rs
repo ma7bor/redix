@@ -13,44 +13,31 @@ use std::collections::BTreeSet;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cold]
 #[inline(never)]
 fn write_fast_get_cold(
     out: &mut rr_transport::Output,
     protocol: Protocol,
-    read: rr_engine::FastRead<'_>,
+    read: rr_engine::FastReadCold,
 ) {
     match read {
-        rr_engine::FastRead::Missing => {
+        rr_engine::FastReadCold::Missing => {
             out.bytes_mut().extend_from_slice(match protocol {
                 Protocol::Resp3 => b"_\r\n",
                 Protocol::Resp2 => b"$-1\r\n",
             });
         }
-        rr_engine::FastRead::String(value) => {
-            rr_resp::write_bulk(out.bytes_mut(), value);
-        }
-        rr_engine::FastRead::SharedString(entry) => {
+        rr_engine::FastReadCold::SharedString(entry) => {
             rr_resp::write_bulk_header(out.bytes_mut(), entry.bytes().len());
             out.push_shared(entry);
             out.bytes_mut().extend_from_slice(b"\r\n");
         }
-        rr_engine::FastRead::WrongType => {
+        rr_engine::FastReadCold::WrongType => {
             out.bytes_mut().push(b'-');
             out.bytes_mut()
                 .extend_from_slice(rr_commands::WRONGTYPE.as_bytes());
             out.bytes_mut().extend_from_slice(b"\r\n");
         }
-    }
-}
-#[inline(always)]
-fn write_fast_get(
-    out: &mut rr_transport::Output,
-    protocol: Protocol,
-    read: rr_engine::FastRead<'_>,
-) {
-    match read {
-        rr_engine::FastRead::String(value) => rr_resp::write_bulk(out.bytes_mut(), value),
-        other => write_fast_get_cold(out, protocol, other),
     }
 }
 fn upper_cow(b: &[u8]) -> Cow<'_, str> {
@@ -282,11 +269,12 @@ impl rr_transport::Client for Client {
                     if blocked & READ_BLOCK != 0 {
                         break;
                     }
-                    let handled = conn.try_fast_get_with_seed(db, key, seed, |read| {
-                        write_fast_get(out, protocol, read)
-                    });
-                    if handled.is_none() {
-                        break;
+                    if let Some(cold) =
+                        conn.try_fast_get_with_seed_prechecked(db, key, seed, |value| {
+                            rr_resp::write_bulk(out.bytes_mut(), value)
+                        })
+                    {
+                        write_fast_get_cold(out, protocol, cold);
                     }
                     cursor = next;
                 }

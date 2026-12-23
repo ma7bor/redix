@@ -14,16 +14,17 @@ pub use tls::{listen_tls, listen_tls_with_limit, server_config};
 
 pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
 
-#[derive(Clone)]
-pub struct Outbound {
-    stream: Arc<TcpStream>,
-    push_lock: Arc<Mutex<()>>,
-    push_used: Arc<AtomicBool>,
-    proto: Arc<AtomicU8>,
+struct OutboundInner {
+    stream: TcpStream,
+    push_lock: Mutex<()>,
+    push_used: AtomicBool,
+    proto: AtomicU8,
 }
+#[derive(Clone)]
+pub struct Outbound(Arc<OutboundInner>);
 impl Outbound {
     fn proto(&self) -> Protocol {
-        if self.proto.load(Ordering::Acquire) == 3 {
+        if self.0.proto.load(Ordering::Acquire) == 3 {
             Protocol::Resp3
         } else {
             Protocol::Resp2
@@ -33,22 +34,22 @@ impl Outbound {
     /// before exposing it to another thread. While unmarked, `flushes` runs
     /// completely lock-free on the connection thread.
     pub fn mark_shared(&self) {
-        self.push_used.store(true, Ordering::Release);
+        self.0.push_used.store(true, Ordering::Release);
     }
     pub fn shutdown(&self) {
-        let _ = self.stream.shutdown(Shutdown::Both);
+        let _ = self.0.stream.shutdown(Shutdown::Both);
     }
     pub fn send(&self, reply: Reply) {
-        self.push_used.store(true, Ordering::Release);
+        self.0.push_used.store(true, Ordering::Release);
         let p = self.proto();
         let mut buf = Vec::with_capacity(64);
         let encoded = write(&mut buf, p, &reply).is_ok();
         if encoded {
-            let _guard = self.push_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if (&*self.stream).write_all(&buf).is_ok() {
+            let _guard = self.0.push_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if (&self.0.stream).write_all(&buf).is_ok() {
                 return;
             }
-            let _ = self.stream.shutdown(Shutdown::Both);
+            let _ = self.0.stream.shutdown(Shutdown::Both);
         }
     }
 }
@@ -123,7 +124,7 @@ impl Output {
         self.shared.clear();
         self.shared_bytes = 0;
         if self.bytes.capacity() > MAX_RETAINED_BUF {
-            self.bytes = Vec::with_capacity(64 * 1024);
+            self.bytes = Vec::with_capacity(32 * 1024);
         }
         if self.shared.capacity() > 64 {
             self.shared = Vec::new();
@@ -238,34 +239,43 @@ fn write_vectored_drain(mut out: &TcpStream, data: &mut Output) -> io::Result<()
 }
 #[inline(never)]
 fn flushes_locked(outbound: &Outbound, data: &mut Output) -> io::Result<()> {
-    let _guard = outbound.push_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = outbound
+        .0
+        .push_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let result = if data.shared.is_empty() {
-        (&*outbound.stream).write_all(&data.bytes)
+        (&outbound.0.stream).write_all(&data.bytes)
     } else {
-        write_vectored_drain(&outbound.stream, data)
+        write_vectored_drain(&outbound.0.stream, data)
     };
     data.clear();
     if result.is_err() {
-        let _ = outbound.stream.shutdown(Shutdown::Both);
+        let _ = outbound.0.stream.shutdown(Shutdown::Both);
     }
     result
+}
+#[cold]
+#[inline(never)]
+fn flush_mid_chunk(outbound: &Outbound, data: &mut Output) -> io::Result<()> {
+    flushes(outbound, data)
 }
 #[inline(always)]
 fn flushes(outbound: &Outbound, data: &mut Output) -> io::Result<()> {
     if data.is_empty() {
         return Ok(());
     }
-    if outbound.push_used.load(Ordering::Acquire) {
+    if outbound.0.push_used.load(Ordering::Acquire) {
         return flushes_locked(outbound, data);
     }
     let result = if data.shared.is_empty() {
-        (&*outbound.stream).write_all(&data.bytes)
+        (&outbound.0.stream).write_all(&data.bytes)
     } else {
-        write_vectored_drain(&outbound.stream, data)
+        write_vectored_drain(&outbound.0.stream, data)
     };
     data.clear();
     if result.is_err() {
-        let _ = outbound.stream.shutdown(Shutdown::Both);
+        let _ = outbound.0.stream.shutdown(Shutdown::Both);
     }
     result
 }
@@ -342,6 +352,7 @@ fn process_slow_frame<C: Client>(
         FrameAction::Next(next)
     })
 }
+#[inline(always)]
 fn process_chunk<C: Client>(
     chunk: &[u8],
     client: &mut C,
@@ -355,15 +366,15 @@ fn process_chunk<C: Client>(
         if let Some(next) = client.fast_requests(chunk, cursor, p, output)? {
             cursor = next;
             if output.buffered_bytes() >= MID_CHUNK_FLUSH_BYTES {
-                flushes(outbound, output)?;
+                flush_mid_chunk(outbound, output)?;
             }
             continue;
         }
-        match process_slow_frame(chunk, cursor, client, p, output, proto, &outbound.stream)? {
+        match process_slow_frame(chunk, cursor, client, p, output, proto, &outbound.0.stream)? {
             FrameAction::Next(next) => {
                 cursor = next;
                 if output.buffered_bytes() >= MID_CHUNK_FLUSH_BYTES {
-                    flushes(outbound, output)?;
+                    flush_mid_chunk(outbound, output)?;
                 }
             }
             FrameAction::Break => break,
@@ -375,25 +386,21 @@ fn process_chunk<C: Client>(
 
 fn serve(socket: TcpStream, mut client: impl Client) -> io::Result<()> {
     socket.set_nodelay(true)?;
-    let stream = Arc::new(socket);
-    let proto = Arc::new(AtomicU8::new(2));
-    let push_lock = Arc::new(Mutex::new(()));
-    let push_used = Arc::new(AtomicBool::new(false));
-    let outbound = Outbound {
-        stream: stream.clone(),
-        push_lock,
-        push_used,
-        proto: proto.clone(),
-    };
+    let outbound = Outbound(Arc::new(OutboundInner {
+        stream: socket,
+        push_lock: Mutex::new(()),
+        push_used: AtomicBool::new(false),
+        proto: AtomicU8::new(2),
+    }));
     client.attach(outbound.clone());
     const MAX_BUF: usize = 64 * 1024 * 1024;
     let mut input: Vec<u8> = Vec::new();
-    let mut output = Output::new(64 * 1024);
+    let mut output = Output::new(4 * 1024);
     let mut scratch = [0u8; 32 * 1024];
     let mut p = Protocol::Resp2;
     let result = (|| -> io::Result<()> {
         loop {
-            let n = (&*stream).read(&mut scratch)?;
+            let n = (&outbound.0.stream).read(&mut scratch)?;
             if n == 0 {
                 break;
             }
@@ -403,10 +410,12 @@ fn serve(socket: TcpStream, mut client: impl Client) -> io::Result<()> {
                     &mut client,
                     &mut p,
                     &mut output,
-                    &proto,
+                    &outbound.0.proto,
                     &outbound,
                 )?;
                 if matches!(step, Step::Continue) && cursor < n {
+                    let rem = n - cursor;
+                    input.reserve(rem.max(32 * 1024));
                     input.extend_from_slice(&scratch[cursor..n]);
                 }
                 step
@@ -418,8 +427,14 @@ fn serve(socket: TcpStream, mut client: impl Client) -> io::Result<()> {
                     ));
                 }
                 input.extend_from_slice(&scratch[..n]);
-                let (step, cursor) =
-                    process_chunk(&input, &mut client, &mut p, &mut output, &proto, &outbound)?;
+                let (step, cursor) = process_chunk(
+                    &input,
+                    &mut client,
+                    &mut p,
+                    &mut output,
+                    &outbound.0.proto,
+                    &outbound,
+                )?;
                 if matches!(step, Step::Continue) {
                     if cursor == input.len() {
                         input.clear();
@@ -437,7 +452,7 @@ fn serve(socket: TcpStream, mut client: impl Client) -> io::Result<()> {
                     let _ = write(&mut output, p, &Reply::err("ERR Protocol error"));
                     let _ = flushes(&outbound, &mut output);
                     input.clear();
-                    let _ = stream.shutdown(Shutdown::Both);
+                    let _ = outbound.0.stream.shutdown(Shutdown::Both);
                     return Ok(());
                 }
                 Step::End => {
@@ -449,9 +464,9 @@ fn serve(socket: TcpStream, mut client: impl Client) -> io::Result<()> {
         }
         Ok(())
     })();
-    drop(outbound);
     drop(client);
-    let _ = stream.shutdown(Shutdown::Both);
+    let _ = outbound.0.stream.shutdown(Shutdown::Both);
+    drop(outbound);
     result
 }
 struct LiveGuard(Arc<AtomicUsize>);

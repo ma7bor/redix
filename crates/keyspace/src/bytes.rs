@@ -189,16 +189,20 @@ impl SmallBytes {
     }
     #[inline(always)]
     pub fn overwrite(&mut self, value: &[u8]) {
-        if value.len() <= INLINE
-            && let Self::Inline { len, data } = self
-        {
-            if value.len() == INLINE {
-                data.copy_from_slice(value);
-            } else {
-                data[..value.len()].copy_from_slice(value);
+        if let Self::Inline { len, data } = self {
+            if let Ok(src) = <&[u8; INLINE]>::try_from(value) {
+                data[0..16].copy_from_slice(&src[0..16]);
+                data[16..32].copy_from_slice(&src[16..32]);
+                data[32..48].copy_from_slice(&src[32..48]);
+                data[48..64].copy_from_slice(&src[48..64]);
+                *len = INLINE as u8;
+                return;
             }
-            *len = value.len() as u8;
-            return;
+            if value.len() < INLINE {
+                data[..value.len()].copy_from_slice(value);
+                *len = value.len() as u8;
+                return;
+            }
         }
         self.overwrite_cold(value);
     }

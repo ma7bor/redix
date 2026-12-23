@@ -232,30 +232,30 @@ pub fn parse_fast_get_set<'a>(buf: &'a [u8], start: usize) -> Option<FastFrame<'
     if b[12] != b'\n' {
         return None;
     }
-    let get = match (b[1], command) {
-        (b'2', c) if c == u32::from_le_bytes(*b"GET\r") => true,
-        (b'3', c) if c == u32::from_le_bytes(*b"SET\r") => false,
-        _ => return None,
-    };
-    let (key, p) = fast_bulk(b, 13)?;
-    if get {
-        if key.len() > MAX_BULK - 3 {
-            return None;
+    match (b[1], command) {
+        (b'2', c) if c == u32::from_le_bytes(*b"GET\r") => {
+            let (key, p) = fast_bulk(b, 13)?;
+            if key.len() > MAX_BULK - 3 {
+                return None;
+            }
+            Some(FastFrame::Get {
+                key,
+                next: start + p,
+            })
         }
-        Some(FastFrame::Get {
-            key,
-            next: start + p,
-        })
-    } else {
-        let (value, p) = fast_bulk(b, p)?;
-        if key.len() + value.len() > MAX_BULK - 3 {
-            return None;
+        (b'3', c) if c == u32::from_le_bytes(*b"SET\r") => {
+            let (key, p) = fast_bulk(b, 13)?;
+            let (value, p) = fast_bulk(b, p)?;
+            if key.len() + value.len() > MAX_BULK - 3 {
+                return None;
+            }
+            Some(FastFrame::Set {
+                key,
+                value,
+                next: start + p,
+            })
         }
-        Some(FastFrame::Set {
-            key,
-            value,
-            next: start + p,
-        })
+        _ => None,
     }
 }
 /// Try to parse the common complete `*1..3` bulk-array form with CRLF
@@ -416,15 +416,16 @@ fn fill_bulk_header_large(len: usize, hdr: &mut [u8; 24]) -> usize {
 #[inline(always)]
 fn push_bulk_header(out: &mut Vec<u8>, len: usize) {
     if len < 10 {
-        out.extend_from_slice(&[b'$', b'0' + len as u8, b'\r', b'\n']);
+        out.extend_from_slice(&[b'$', b'0' + len as u8, b'\r']);
+        out.push(b'\n');
     } else if len < 100 {
         out.extend_from_slice(&[
             b'$',
             b'0' + (len / 10) as u8,
             b'0' + (len % 10) as u8,
             b'\r',
-            b'\n',
         ]);
+        out.push(b'\n');
     } else if len < 1000 {
         out.extend_from_slice(&[
             b'$',
@@ -432,8 +433,8 @@ fn push_bulk_header(out: &mut Vec<u8>, len: usize) {
             b'0' + (len / 10 % 10) as u8,
             b'0' + (len % 10) as u8,
             b'\r',
-            b'\n',
         ]);
+        out.push(b'\n');
     } else {
         let mut hdr = [0u8; 24];
         let n = fill_bulk_header_large(len, &mut hdr);
@@ -460,15 +461,17 @@ fn write_bulk_general(out: &mut Vec<u8>, bytes: &[u8]) {
     out.reserve(bytes.len() + extra);
     push_bulk_header(out, bytes.len());
     rr_kernel::extend_bytes(out, bytes);
-    out.extend_from_slice(b"\r\n");
+    out.push(b'\r');
+    out.push(b'\n');
 }
 #[inline(always)]
 pub fn write_bulk(out: &mut Vec<u8>, bytes: &[u8]) {
-    if bytes.len() == 64 {
+    if let Ok(src) = <&[u8; 64]>::try_from(bytes) {
         out.reserve(71);
         out.extend_from_slice(b"$64\r\n");
-        out.extend_from_slice(&bytes[..64]);
-        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(src);
+        out.push(b'\r');
+        out.push(b'\n');
     } else {
         write_bulk_general(out, bytes);
     }

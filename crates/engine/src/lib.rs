@@ -12,7 +12,7 @@ mod script;
 mod shard;
 mod wait;
 pub use acl::Acl;
-pub use fast::{FastRead, READ_BLOCK, SharedBulk, WRITE_BLOCK};
+pub use fast::{FastRead, FastReadCold, READ_BLOCK, SharedBulk, WRITE_BLOCK};
 pub use memory::{MemoryPolicy, human_bytes, parse_memory_bytes};
 use overlay::{Base, Changes, Overlay};
 pub use pubsub::{PubSub, PushSink};
