@@ -5,7 +5,7 @@
 <h1 align="center">Redix</h1>
 
 <p align="center">
-  <strong>A blazing-fast, Redis-compatible server written in Rust for mission-critical distributed systems. Up to 7.73× the throughput of Redis in the measured SET workload, with shard-per-core execution, bounded-uncertainty time, and strict durability.</strong>
+  <strong>A blazing-fast, Redis-compatible server written in Rust for mission-critical distributed systems. Up to 8.53× the throughput of Redis in the measured SET workload, with shard-per-core execution, bounded-uncertainty time, and strict durability.</strong>
 </p>
 
 <p align="center">
@@ -44,7 +44,7 @@
 <p align="center"><strong>A Redis-compatible in-memory data server, written in Rust,<br>for workloads where every write and every millisecond counts.</strong></p>
 
 <p align="center">
-  <img src="docs/assets/repo/pillars.svg" alt="Drop-in: your Redis clients and redis-cli work unchanged. Faster: up to 7.73x Redis SET throughput and up to 2.04x faster 1 MiB reads. Safer: no lost writes, no early expiry, fenced locks. One binary: server, replica, cluster node, or Sentinel." width="100%">
+  <img src="docs/assets/repo/pillars.svg" alt="Drop-in: your Redis clients and redis-cli work unchanged. Faster: up to 8.53x Redis SET throughput and up to 2.04x faster 1 MiB reads. Safer: no lost writes, no early expiry, fenced locks. One binary: server, replica, cluster node, or Sentinel." width="100%">
 </p>
 
 <h3 align="center" style="padding: 12px">What only Redix gives you</h3>
@@ -85,7 +85,7 @@ Every subsystem is tested against Redis: protocols, persistence, replication, Cl
 <table>
   <tr>
     <td width="50%"><a href="docs/start/01-getting-started.md"><img src="docs/assets/repo/redix-1-redix.png" alt="Redix: a Redis-compatible in-memory server, built in Rust. Speaks Redis. Answers faster." width="100%"></a></td>
-    <td width="50%"><a href="docs/deep-dives/14-benchmarks.md"><img src="docs/assets/repo/redix-2-benchmark.png" alt="7.73x the SET throughput of Redis, with 5.38x on an 80/20 mix and 5.14x on GET" width="100%"></a></td>
+    <td width="50%"><a href="docs/deep-dives/14-benchmarks.md"><img src="docs/assets/repo/redix-2-benchmark.png" alt="8.53x the SET throughput of Redis, with 6.03x on an 80/20 mix and 5.49x on GET" width="100%"></a></td>
   </tr>
   <tr>
     <td width="50%"><a href="docs/deep-dives/14-benchmarks.md#server-cpu-per-operation"><img src="docs/assets/repo/redix-3-cpu.png" alt="Same core, same 5 microseconds: about 4 SETs on Redis and about 60 on Redix" width="100%"></a></td>
