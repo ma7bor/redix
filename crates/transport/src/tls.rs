@@ -1,6 +1,6 @@
 use super::{
     Client,
-    accept::{LiveGuard, PendingClient, Spawner, ThreadSpawner, accepted},
+    accept::{LiveGuard, accepted, spawn},
 };
 use rr_kernel::{Reply, SocketIo, socket_io};
 use rr_resp::Protocol;
@@ -254,7 +254,6 @@ pub(crate) fn accept_tls_loop<C: Client + Send + 'static>(
     max_clients: Arc<AtomicUsize>,
     live: Arc<AtomicUsize>,
     factory: impl Fn(u64) -> C,
-    spawner: &mut impl Spawner,
 ) -> io::Result<()> {
     for (id, entry) in incoming.enumerate() {
         let Some(socket) = accepted(entry) else {
@@ -267,17 +266,11 @@ pub(crate) fn accept_tls_loop<C: Client + Send + 'static>(
         let guard = LiveGuard(live.clone());
         let c = factory(id as u64 + 1);
         let cfg = config.clone();
-        let pending = PendingClient::new(socket, guard, None);
-        if spawner
-            .spawn(format!("tls-client-{id}"), move || {
-                if let Some((socket, _guard)) = pending.activate() {
-                    let _ = serve_tls(socket, c, cfg);
-                }
-            })
-            .is_err()
-        {
-            continue;
-        }
+        // Without a thread, dropping the closure closes the connection and frees its slot.
+        let _ = spawn(format!("tls-client-{id}"), move || {
+            let _guard = guard;
+            let _ = serve_tls(socket, c, cfg);
+        });
     }
     Ok(())
 }
@@ -300,14 +293,7 @@ pub fn listen_tls_with_limit<C: Client + Send + 'static>(
     factory: impl Fn(u64) -> C,
 ) -> io::Result<()> {
     let live = Arc::new(AtomicUsize::new(0));
-    accept_tls_loop(
-        listener.incoming(),
-        config,
-        max_clients,
-        live,
-        factory,
-        &mut ThreadSpawner,
-    )
+    accept_tls_loop(listener.incoming(), config, max_clients, live, factory)
 }
 
 #[cfg(test)]

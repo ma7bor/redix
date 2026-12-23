@@ -2,7 +2,7 @@ use rr_kernel::{Args, Reply, SocketIo, socket_io};
 use rr_resp::{Protocol, SmallFrame, write};
 mod accept;
 mod tls;
-use accept::{LiveGuard, PendingClient, SPAWN_ERR_REPLY, Spawner, ThreadSpawner, accepted};
+use accept::{LiveGuard, accepted, spawn};
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
@@ -667,7 +667,6 @@ pub(crate) fn accept_loop<C: Client + Send + 'static>(
     max_clients: Arc<AtomicUsize>,
     live: Arc<AtomicUsize>,
     factory: impl Fn(u64) -> C,
-    spawner: &mut impl Spawner,
 ) -> io::Result<()> {
     for (id, entry) in incoming.enumerate() {
         let Some(mut socket) = accepted(entry) else {
@@ -681,17 +680,11 @@ pub(crate) fn accept_loop<C: Client + Send + 'static>(
         live.fetch_add(1, Ordering::Release);
         let guard = LiveGuard(live.clone());
         let c = factory(id as u64 + 1);
-        let pending = PendingClient::new(socket, guard, Some(SPAWN_ERR_REPLY));
-        if spawner
-            .spawn(format!("client-{id}"), move || {
-                if let Some((socket, _guard)) = pending.activate() {
-                    let _ = serve(socket, c);
-                }
-            })
-            .is_err()
-        {
-            continue;
-        }
+        // Without a thread, dropping the closure closes the connection and frees its slot.
+        let _ = spawn(format!("client-{id}"), move || {
+            let _guard = guard;
+            let _ = serve(socket, c);
+        });
     }
     Ok(())
 }
@@ -711,13 +704,7 @@ pub fn listen_with_limit<C: Client + Send + 'static>(
     factory: impl Fn(u64) -> C,
 ) -> io::Result<()> {
     let live = Arc::new(AtomicUsize::new(0));
-    accept_loop(
-        listener.incoming(),
-        max_clients,
-        live,
-        factory,
-        &mut ThreadSpawner,
-    )
+    accept_loop(listener.incoming(), max_clients, live, factory)
 }
 
 #[cfg(test)]

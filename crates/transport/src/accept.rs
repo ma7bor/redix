@@ -1,6 +1,6 @@
 use std::{
-    io::{self, Write},
-    net::{Shutdown, TcpStream},
+    io,
+    net::TcpStream,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -26,8 +26,6 @@ pub(crate) fn accepted(entry: io::Result<TcpStream>) -> Option<TcpStream> {
     }
 }
 
-pub(crate) const SPAWN_ERR_REPLY: &[u8] = b"-ERR unable to spawn client thread\r\n";
-
 pub(crate) struct LiveGuard(pub(crate) Arc<AtomicUsize>);
 
 impl Drop for LiveGuard {
@@ -36,54 +34,21 @@ impl Drop for LiveGuard {
     }
 }
 
-pub(crate) struct PendingClient {
-    guard: Option<LiveGuard>,
-    socket: Option<TcpStream>,
-    err_reply: Option<&'static [u8]>,
+#[cfg(test)]
+thread_local! {
+    /// Makes the next `spawn` on this thread fail.
+    static FAIL_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-impl PendingClient {
-    pub(crate) fn new(
-        socket: TcpStream,
-        guard: LiveGuard,
-        err_reply: Option<&'static [u8]>,
-    ) -> Self {
-        Self {
-            guard: Some(guard),
-            socket: Some(socket),
-            err_reply,
-        }
+pub(crate) fn spawn(
+    name: String,
+    task: impl FnOnce() + Send + 'static,
+) -> io::Result<thread::JoinHandle<()>> {
+    #[cfg(test)]
+    if FAIL_NEXT.take() {
+        return Err(io::ErrorKind::WouldBlock.into());
     }
-
-    pub(crate) fn activate(mut self) -> Option<(TcpStream, LiveGuard)> {
-        Some((self.socket.take()?, self.guard.take()?))
-    }
-}
-
-impl Drop for PendingClient {
-    fn drop(&mut self) {
-        if let Some(mut socket) = self.socket.take() {
-            drop(self.guard.take());
-            if let Some(reply) = self.err_reply
-                && socket.set_nonblocking(true).is_ok()
-            {
-                let _ = socket.write_all(reply);
-                let _ = socket.shutdown(Shutdown::Write);
-            }
-        }
-    }
-}
-
-pub(crate) trait Spawner {
-    fn spawn<F: FnOnce() + Send + 'static>(&mut self, name: String, task: F) -> io::Result<()>;
-}
-
-pub(crate) struct ThreadSpawner;
-
-impl Spawner for ThreadSpawner {
-    fn spawn<F: FnOnce() + Send + 'static>(&mut self, name: String, task: F) -> io::Result<()> {
-        thread::Builder::new().name(name).spawn(task).map(|_| ())
-    }
+    thread::Builder::new().name(name).spawn(task)
 }
 
 #[cfg(test)]
@@ -95,46 +60,26 @@ mod tests {
     use rustls::{
         ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::CertificateDer,
     };
-    use std::{fs, io::Read, net::TcpListener, path::Path, sync::Mutex};
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::TcpListener,
+        path::Path,
+    };
 
     const CERT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test-only-cert.pem");
     const KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test-only-key.pem");
     const PING_QUIT: &[u8] = b"*1\r\n$4\r\nPING\r\n*1\r\n$4\r\nQUIT\r\n";
 
-    struct FailFirstSpawner {
-        failed: bool,
-        handles: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
-    }
-
-    impl FailFirstSpawner {
-        fn new() -> (Self, Arc<Mutex<Vec<thread::JoinHandle<()>>>>) {
-            let handles = Arc::new(Mutex::new(Vec::new()));
-            (
-                Self {
-                    failed: false,
-                    handles: handles.clone(),
-                },
-                handles,
-            )
-        }
-    }
-
-    impl Spawner for FailFirstSpawner {
-        fn spawn<F: FnOnce() + Send + 'static>(&mut self, name: String, task: F) -> io::Result<()> {
-            if !self.failed {
-                self.failed = true;
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "simulated EAGAIN",
-                ));
+    /// A client thread frees its slot just after the client sees the connection close.
+    fn wait_until_idle(live: &AtomicUsize) {
+        for _ in 0..500 {
+            if live.load(Ordering::Acquire) == 0 {
+                return;
             }
-            let handle = thread::Builder::new().name(name).spawn(task)?;
-            self.handles
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(handle);
-            Ok(())
+            thread::sleep(Duration::from_millis(10));
         }
+        panic!("a client slot was never freed");
     }
 
     struct Echo;
@@ -156,15 +101,14 @@ mod tests {
         let max_clients = Arc::new(AtomicUsize::new(1));
         let live = Arc::new(AtomicUsize::new(0));
         let server_live = live.clone();
-        let (mut spawner, handles) = FailFirstSpawner::new();
 
         let server = thread::spawn(move || {
+            FAIL_NEXT.set(true);
             crate::accept_loop(
                 listener.incoming().take(2),
                 max_clients,
                 server_live,
                 |_| Echo,
-                &mut spawner,
             )
         });
 
@@ -172,10 +116,9 @@ mod tests {
         client1
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut err_buf = Vec::new();
-        client1.read_to_end(&mut err_buf).unwrap();
-        assert_eq!(err_buf, SPAWN_ERR_REPLY);
-        assert_eq!(live.load(Ordering::Acquire), 0);
+        let mut buf = Vec::new();
+        client1.read_to_end(&mut buf).unwrap();
+        assert!(buf.is_empty());
 
         let mut client2 = TcpStream::connect(addr).unwrap();
         client2
@@ -187,16 +130,7 @@ mod tests {
         assert_eq!(got, PING_QUIT);
 
         assert!(server.join().unwrap().is_ok());
-        let joined: Vec<_> = handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .collect();
-        assert_eq!(joined.len(), 1);
-        for handle in joined {
-            handle.join().unwrap();
-        }
-        assert_eq!(live.load(Ordering::Acquire), 0);
+        wait_until_idle(&live);
     }
 
     #[test]
@@ -219,7 +153,6 @@ mod tests {
                 Arc::new(AtomicUsize::new(1)),
                 server_live,
                 |_| Echo,
-                &mut ThreadSpawner,
             )
         });
         let mut client = TcpStream::connect(addr).unwrap();
@@ -241,7 +174,6 @@ mod tests {
             Arc::new(AtomicUsize::new(1)),
             live.clone(),
             |_| Echo,
-            &mut ThreadSpawner,
         );
         assert!(result.is_ok());
         assert_eq!(live.load(Ordering::Acquire), 0);
@@ -256,16 +188,15 @@ mod tests {
         let max_clients = Arc::new(AtomicUsize::new(1));
         let live = Arc::new(AtomicUsize::new(0));
         let server_live = live.clone();
-        let (mut spawner, handles) = FailFirstSpawner::new();
 
         let server = thread::spawn(move || {
+            FAIL_NEXT.set(true);
             crate::tls::accept_tls_loop(
                 listener.incoming().take(2),
                 server_cfg,
                 max_clients,
                 server_live,
                 |_| Echo,
-                &mut spawner,
             )
         });
 
@@ -276,7 +207,6 @@ mod tests {
         let mut buf = Vec::new();
         client1.read_to_end(&mut buf).unwrap();
         assert!(buf.is_empty());
-        assert_eq!(live.load(Ordering::Acquire), 0);
 
         let mut roots = RootCertStore::empty();
         for cert in crate::tls::pem_blocks(&fs::read(CERT).unwrap(), &["CERTIFICATE"]).unwrap() {
@@ -298,15 +228,6 @@ mod tests {
         assert_eq!(got, PING_QUIT);
 
         assert!(server.join().unwrap().is_ok());
-        let joined: Vec<_> = handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .collect();
-        assert_eq!(joined.len(), 1);
-        for handle in joined {
-            handle.join().unwrap();
-        }
-        assert_eq!(live.load(Ordering::Acquire), 0);
+        wait_until_idle(&live);
     }
 }
