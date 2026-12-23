@@ -304,6 +304,66 @@ pub fn parse_small_frame_into<'a>(
     frame.next = start + p;
     Some(())
 }
+/// The length an unfinished array frame at the start of `buf` is known to need,
+/// counting only the arguments whose size has arrived. Returns 0 when nothing is
+/// known. This is a sizing hint: it validates nothing.
+pub fn declared_len(buf: &[u8]) -> usize {
+    let mut pos = 0;
+    let mut known = 0;
+    while let Ok(Some((line, next))) = scan_line(buf, pos) {
+        let (len, tail) = match line.split_first() {
+            Some((b'*', _)) if pos == 0 => (0, 0),
+            Some((b'$', digits)) => match size(digits) {
+                Ok(len) => (len, 2),
+                Err(_) => break,
+            },
+            _ => break,
+        };
+        known = next.saturating_add(len).saturating_add(tail);
+        if known >= buf.len() {
+            break;
+        }
+        pos = known;
+    }
+    known
+}
+/// The arguments of an array frame in which only the last one is unfinished,
+/// with the size that argument declares. The last argument holds the bytes that
+/// have arrived, in a buffer with room for the rest and its CRLF, up to
+/// `max_reserve` bytes. Anything else, including every invalid frame, returns `None`
+/// and is left to [`parse_buffer`].
+pub fn open_value(buf: &[u8], max_reserve: usize) -> Option<(Args, usize)> {
+    let (head, mut pos) = scan_line(buf, 0).ok()??;
+    let n = size(head.strip_prefix(b"*")?).ok()?;
+    if n == 0 || n > 65536 {
+        return None;
+    }
+    let mut total = 0usize;
+    let mut args = Args::new();
+    for left in (0..n).rev() {
+        let (line, next) = scan_line(buf, pos).ok()??;
+        let len = size(line.strip_prefix(b"$")?).ok()?;
+        total = total.checked_add(len)?;
+        if total > 16 * 1024 * 1024 {
+            return None;
+        }
+        let rest = &buf[next..];
+        if left == 0 {
+            return (rest.len() <= len).then(|| {
+                let mut value = Vec::with_capacity((len + 2).min(max_reserve).max(rest.len()));
+                value.extend_from_slice(rest);
+                args.push(value);
+                (args, len)
+            });
+        }
+        if rest.get(len..len + 2)? != b"\r\n" {
+            return None;
+        }
+        args.push(rest[..len].to_vec());
+        pos = next + len + 2;
+    }
+    None
+}
 /// Full RESP parser returning owned arguments and the cursor immediately after
 /// the frame. Also accepts inline commands and reports incomplete input.
 pub fn parse_buffer(buf: &[u8], start: usize) -> io::Result<Option<(Args, usize)>> {

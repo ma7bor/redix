@@ -60,3 +60,13 @@ fn send_reaches_the_writer_in_one_piece() {
     rr_resp::send(&mut out, Protocol::Resp2, &frame).unwrap();
     assert_eq!(out.0, [b"*2\r\n$3\r\nSET\r\n:-7\r\n".to_vec()]);
 }
+
+#[test]
+fn bulk_headers_are_exact_at_every_length() {
+    let edges = (0..8).flat_map(|p| [10usize.pow(p) - 1, 10usize.pow(p)]);
+    for len in edges.chain([64, 1024, 16_384, 1_048_576]) {
+        let mut out = Vec::new();
+        rr_resp::write_bulk_header(&mut out, len);
+        assert_eq!(out, format!("${len}\r\n").as_bytes());
+    }
+}
