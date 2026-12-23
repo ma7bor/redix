@@ -1,4 +1,6 @@
 //! Only binary identifiers and strongly typed coordinates belong here.
+mod socket;
+pub use socket::{SocketIo, socket_io};
 mod compat;
 mod truetime;
 mod wait;

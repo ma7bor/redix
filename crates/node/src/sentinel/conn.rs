@@ -1,7 +1,7 @@
 //! Minimal blocking RESP client used for monitoring and failover actions.
 use rr_kernel::Reply;
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader},
     net::{SocketAddr, TcpStream},
     time::Duration,
 };
@@ -27,9 +27,8 @@ impl RespConn {
     }
     pub fn command(&mut self, parts: &[&[u8]]) -> Result<Reply> {
         let req = Reply::Array(parts.iter().map(|p| Reply::Bulk(p.to_vec())).collect());
-        rr_resp::write(&mut self.stream, rr_resp::Protocol::Resp2, &req)
+        rr_resp::send(&mut self.stream, rr_resp::Protocol::Resp2, &req)
             .map_err(|e| e.to_string())?;
-        self.stream.flush().map_err(|e| e.to_string())?;
         read_reply(&mut self.reader)
     }
     pub fn read_one(&mut self) -> Result<Reply> {
@@ -40,9 +39,8 @@ impl RespConn {
             Reply::Bulk(b"SUBSCRIBE".to_vec()),
             Reply::Bulk(channel.to_vec()),
         ]);
-        rr_resp::write(&mut self.stream, rr_resp::Protocol::Resp2, &req)
+        rr_resp::send(&mut self.stream, rr_resp::Protocol::Resp2, &req)
             .map_err(|e| e.to_string())?;
-        self.stream.flush().map_err(|e| e.to_string())?;
         let _ = read_reply(&mut self.reader)?;
         Ok(())
     }

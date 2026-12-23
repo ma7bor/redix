@@ -21,6 +21,37 @@ pub enum SmallBytes {
 
 const _: () = assert!(std::mem::size_of::<SmallBytes>() == 72);
 
+/// Copy fewer than `INLINE` bytes in fixed-size pieces, the last overlapping.
+///
+/// `memcpy` and vectorized loops use vector registers, whose first use after a
+/// blocking read traps into the kernel on Intel macOS. See
+/// `rr_kernel::extend_bytes`. Kept out of line so the 64-byte path stays small.
+#[inline(never)]
+fn copy_small(dst: &mut [u8; INLINE], src: &[u8]) {
+    #[inline(always)]
+    fn piece<const N: usize>(dst: &mut [u8; INLINE], src: &[u8], at: usize) {
+        dst[at..at + N].copy_from_slice(&src[at..at + N]);
+    }
+    let len = src.len();
+    if len >= 16 {
+        piece::<16>(dst, src, 0);
+        if len >= 32 {
+            piece::<16>(dst, src, 16);
+        }
+        if len >= 48 {
+            piece::<16>(dst, src, 32);
+        }
+        piece::<16>(dst, src, len - 16);
+    } else if len >= 8 {
+        piece::<8>(dst, src, 0);
+        piece::<8>(dst, src, len - 8);
+    } else {
+        for (to, from) in dst.iter_mut().zip(src) {
+            *to = *from;
+        }
+    }
+}
+
 impl Default for SmallBytes {
     #[inline]
     fn default() -> Self {
@@ -199,7 +230,7 @@ impl SmallBytes {
                 return;
             }
             if value.len() < INLINE {
-                data[..value.len()].copy_from_slice(value);
+                copy_small(data, value);
                 *len = value.len() as u8;
                 return;
             }
@@ -400,5 +431,20 @@ impl<'de> Visitor<'de> for SmallBytesVisitor {
 impl<'de> Deserialize<'de> for SmallBytes {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_bytes(SmallBytesVisitor)
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    #[test]
+    fn overwrite_matches_the_source_at_every_inline_length() {
+        let src: Vec<u8> = (1..=INLINE as u8).collect();
+        for len in 0..=INLINE {
+            let mut value = SmallBytes::from(&[0xff; INLINE][..]);
+            value.overwrite(&src[..len]);
+            assert_eq!(value.as_slice(), &src[..len]);
+        }
     }
 }

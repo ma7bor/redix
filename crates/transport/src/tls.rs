@@ -1,5 +1,5 @@
 use super::Client;
-use rr_kernel::Reply;
+use rr_kernel::{Reply, SocketIo, socket_io};
 use rr_resp::Protocol;
 use rustls::{
     ServerConfig, ServerConnection, StreamOwned,
@@ -10,7 +10,7 @@ use rustls::{
 };
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, BufRead, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     path::Path,
     sync::Arc,
@@ -157,6 +157,50 @@ pub fn server_config(
     };
     Ok(Arc::new(config))
 }
+/// TLS stream that gathers encoded replies into one write.
+///
+/// Every write to a rustls stream becomes its own encrypted record and `send`,
+/// and a reply is encoded in many small pieces. Replies are therefore held here
+/// and sent before the next read that could wait for the peer.
+struct TlsIo {
+    tls: StreamOwned<ServerConnection, SocketIo>,
+    out: Vec<u8>,
+}
+impl TlsIo {
+    fn send(&mut self) -> io::Result<()> {
+        if self.out.is_empty() {
+            return Ok(());
+        }
+        let result = self
+            .tls
+            .write_all(&self.out)
+            .and_then(|()| self.tls.flush());
+        self.out.clear();
+        self.out.shrink_to(super::MAX_RETAINED_BUF);
+        result
+    }
+}
+impl BufRead for TlsIo {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if !self.out.is_empty() {
+            let buffered = matches!(self.tls.conn.reader().fill_buf(), Ok(b) if !b.is_empty());
+            if !buffered {
+                self.send()?;
+            }
+        }
+        self.tls.fill_buf()
+    }
+    fn consume(&mut self, n: usize) {
+        self.tls.consume(n);
+    }
+}
+impl Read for TlsIo {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.fill_buf()?.read(buf)?;
+        self.consume(n);
+        Ok(n)
+    }
+}
 fn serve_tls(
     socket: TcpStream,
     mut client: impl Client,
@@ -166,15 +210,18 @@ fn serve_tls(
     socket.set_read_timeout(Some(Duration::from_secs(300)))?;
     socket.set_write_timeout(Some(Duration::from_secs(30)))?;
     let conn = ServerConnection::new(config).map_err(|_| invalid("TLS handshake setup failed"))?;
-    let mut tls = StreamOwned::new(conn, socket);
+    let mut tls = TlsIo {
+        tls: StreamOwned::new(conn, socket_io(&socket)?),
+        out: Vec::with_capacity(512),
+    };
     let mut p = Protocol::Resp2;
     loop {
         let frame = match rr_resp::read(&mut tls) {
             Ok(Some(a)) => a,
             Ok(None) => break,
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                let _ = rr_resp::write(&mut tls, p, &Reply::err("ERR Protocol error"));
-                let _ = tls.flush();
+                let _ = rr_resp::write(&mut tls.out, p, &Reply::err("ERR Protocol error"));
+                let _ = tls.send();
                 break;
             }
             Err(_) => break,
@@ -183,13 +230,16 @@ fn serve_tls(
             continue;
         }
         let (reply, end) = client.request(frame, &mut p);
-        rr_resp::write(&mut tls, p, &reply)?;
-        tls.flush()?;
+        rr_resp::write(&mut tls.out, p, &reply)?;
         if end {
+            tls.send()?;
             break;
         }
+        if tls.out.len() >= super::MID_CHUNK_FLUSH_BYTES {
+            tls.send()?;
+        }
     }
-    let _ = tls.sock.shutdown(Shutdown::Both);
+    let _ = socket.shutdown(Shutdown::Both);
     let _ = client;
     Ok(())
 }
@@ -232,4 +282,67 @@ pub fn listen_tls_with_limit<C: Client + Send + 'static>(
             })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rr_kernel::Args;
+    use rustls::{ClientConfig, ClientConnection, RootCertStore};
+
+    /// Self-signed fixture for `localhost`, used only by this test.
+    const CERT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test-only-cert.pem");
+    const KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test-only-key.pem");
+
+    struct Echo;
+    impl Client for Echo {
+        fn request(&mut self, args: Args, _: &mut Protocol) -> (Reply, bool) {
+            let end = args[0] == b"QUIT";
+            (
+                Reply::Array(args.into_iter().map(Reply::Bulk).collect()),
+                end,
+            )
+        }
+    }
+
+    #[test]
+    fn gathered_replies_stay_ordered_and_never_wait_for_a_partial_frame() {
+        let config = server_config(Path::new(CERT), Path::new(KEY), None, false).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            serve_tls(socket, Echo, config)
+        });
+
+        let mut roots = RootCertStore::empty();
+        for cert in pem_blocks(&fs::read(CERT).unwrap(), &["CERTIFICATE"]).unwrap() {
+            roots.add(CertificateDer::from(cert)).unwrap();
+        }
+        let config = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let conn =
+            ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap()).unwrap();
+        let socket = TcpStream::connect(addr).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut client = StreamOwned::new(conn, socket);
+        let expect = |client: &mut StreamOwned<_, _>, want: &[u8]| {
+            let mut got = vec![0; want.len()];
+            client.read_exact(&mut got).unwrap();
+            assert_eq!(got, want);
+        };
+
+        // Two complete frames and the start of a third: both replies must
+        // arrive although the server is still waiting for the rest.
+        client
+            .write_all(b"*1\r\n$1\r\na\r\n*1\r\n$1\r\nb\r\n*1\r\n$4\r\nQU")
+            .unwrap();
+        expect(&mut client, b"*1\r\n$1\r\na\r\n*1\r\n$1\r\nb\r\n");
+        client.write_all(b"IT\r\n").unwrap();
+        expect(&mut client, b"*1\r\n$4\r\nQUIT\r\n");
+        server.join().unwrap().unwrap();
+    }
 }

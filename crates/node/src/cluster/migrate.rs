@@ -3,7 +3,7 @@ use super::*;
 use rr_commands::Op;
 use rr_kernel::Reply;
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader},
     net::TcpStream,
     time::Duration,
 };
@@ -93,8 +93,7 @@ pub(crate) fn migrate(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     });
     let send_cmd = |w: &mut TcpStream, parts: &[&[u8]]| -> std::io::Result<()> {
         let frame = Reply::Array(parts.iter().map(|p| Reply::Bulk(p.to_vec())).collect());
-        rr_resp::write(w, rr_resp::Protocol::Resp2, &frame)?;
-        w.flush()
+        rr_resp::send(w, rr_resp::Protocol::Resp2, &frame)
     };
     let read_status = |r: &mut BufReader<TcpStream>| -> std::io::Result<(bool, String)> {
         let mut line = String::new();

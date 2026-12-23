@@ -477,6 +477,14 @@ pub fn write_bulk(out: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
+/// Encode a frame and hand it to an unbuffered writer in one call. [`write`]
+/// emits many small pieces, each of which would be its own socket send.
+pub fn send(w: &mut impl Write, p: Protocol, r: &Reply) -> io::Result<()> {
+    let mut frame = Vec::with_capacity(256);
+    write(&mut frame, p, r)?;
+    w.write_all(&frame)?;
+    w.flush()
+}
 pub fn write(w: &mut impl Write, p: Protocol, r: &Reply) -> io::Result<()> {
     use Reply::*;
     let three = matches!(p, Protocol::Resp3);

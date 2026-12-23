@@ -1,5 +1,5 @@
 //! Consistent snapshots followed by a bounded replication stream with offsets.
-use rr_kernel::wait_until;
+use rr_kernel::{SocketIo, socket_io, wait_until};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::{self, BufRead, BufReader, Read, Write},
@@ -227,22 +227,19 @@ impl Subscription {
         offset: u64,
         image: &[u8],
     ) -> io::Result<()> {
-        write!(
-            socket,
-            "+FULLRESYNC {replid} {offset}\r\n${}\r\n",
-            image.len()
-        )?;
+        let head = format!("+FULLRESYNC {replid} {offset}\r\n${}\r\n", image.len());
+        socket.write_all(head.as_bytes())?;
         socket.write_all(image)?;
         self.stream_tail(socket)
     }
     pub fn stream_partial(self, mut socket: TcpStream, missed: &[u8]) -> io::Result<()> {
-        write!(socket, "+CONTINUE {}\r\n", self.feed.replid())?;
+        socket.write_all(format!("+CONTINUE {}\r\n", self.feed.replid()).as_bytes())?;
         if !missed.is_empty() {
             socket.write_all(missed)?;
         }
         self.stream_tail(socket)
     }
-    fn stream_tail(self, mut socket: TcpStream) -> io::Result<()> {
+    fn stream_tail(self, socket: TcpStream) -> io::Result<()> {
         self.feed
             .state
             .0
@@ -251,7 +248,8 @@ impl Subscription {
             .peers
             .insert(self.id, socket.peer_addr()?);
         socket.set_read_timeout(None)?;
-        let reader = socket.try_clone()?;
+        let reader = socket_io(&socket)?;
+        let mut out = socket_io(&socket)?;
         let disconnected = Arc::new(AtomicBool::new(false));
         let closed = disconnected.clone();
         let feed = self.feed.clone();
@@ -287,7 +285,7 @@ impl Subscription {
             while !disconnected.load(Ordering::Acquire) {
                 match self.rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(bytes) => {
-                        socket.write_all(&bytes)?;
+                        out.write_all(&bytes)?;
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -313,15 +311,15 @@ pub fn connect_addr_port(
     let socket = TcpStream::connect((host, port))?;
     socket.set_read_timeout(Some(Duration::from_secs(30)))?;
     socket.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let mut r = BufReader::new(socket);
+    let mut r = BufReader::new(socket_io(&socket)?);
     if listener_port != 0 {
         let p = listener_port.to_string();
-        write!(
-            r.get_mut(),
+        let hello = format!(
             "*3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n${}\r\n{}\r\n",
             p.len(),
             p
-        )?;
+        );
+        r.get_mut().write_all(hello.as_bytes())?;
         let mut line = String::new();
         while line.is_empty() || line == "\n" || line == "\r\n" {
             line.clear();
@@ -381,7 +379,7 @@ pub fn connect_addr_port(
     Ok((image, Upstream { input: r, offset }))
 }
 pub struct Upstream {
-    input: BufReader<TcpStream>,
+    input: BufReader<SocketIo>,
     offset: u64,
 }
 impl Upstream {
@@ -443,12 +441,14 @@ impl Upstream {
             if pending.is_none() {
                 progress(self.offset);
                 let n = self.offset.to_string();
-                write!(
-                    self.input.get_mut(),
+                // One write per ACK: formatting straight into the socket sends
+                // every fragment of the frame separately.
+                let ack = format!(
                     "*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n${}\r\n{}\r\n",
                     n.len(),
                     n
-                )?;
+                );
+                self.input.get_mut().write_all(ack.as_bytes())?;
                 let _ = request;
             }
         }

@@ -42,3 +42,21 @@ fn writes_common_replies_without_formatting_path() {
         b"+OK\r\n:2\r\n"
     );
 }
+
+#[test]
+fn send_reaches_the_writer_in_one_piece() {
+    struct Pieces(Vec<Vec<u8>>);
+    impl std::io::Write for Pieces {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.push(b.to_vec());
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = Pieces(vec![]);
+    let frame = Reply::Array(vec![Reply::Bulk(b"SET".to_vec()), Reply::Int(-7)]);
+    rr_resp::send(&mut out, Protocol::Resp2, &frame).unwrap();
+    assert_eq!(out.0, [b"*2\r\n$3\r\nSET\r\n:-7\r\n".to_vec()]);
+}

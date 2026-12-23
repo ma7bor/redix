@@ -1,4 +1,4 @@
-use rr_kernel::{Args, Reply};
+use rr_kernel::{Args, Reply, SocketIo, socket_io};
 use rr_resp::{Protocol, SmallFrame, write};
 mod tls;
 use std::{
@@ -13,23 +13,6 @@ use std::{
 pub use tls::{listen_tls, listen_tls_with_limit, server_config};
 
 pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
-
-/// Data-path handle for a connected socket.
-///
-/// `TcpStream` always calls `recv`/`send`, whose socket-specific argument
-/// handling costs about 1,000 more kernel instructions per request batch on
-/// macOS than plain `read`/`write`. A `File` over the same socket uses those.
-#[cfg(unix)]
-type SocketIo = std::fs::File;
-#[cfg(not(unix))]
-type SocketIo = TcpStream;
-
-fn socket_io(stream: &TcpStream) -> io::Result<SocketIo> {
-    let stream = stream.try_clone()?;
-    #[cfg(unix)]
-    let stream = SocketIo::from(std::os::fd::OwnedFd::from(stream));
-    Ok(stream)
-}
 
 struct OutboundInner {
     /// Control handle: shutdown and connection takeover.
