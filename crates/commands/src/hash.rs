@@ -230,6 +230,85 @@ fn persist_command(a: &Args, s: &mut (impl Dataset + ?Sized), now: i64) -> Resul
     }
     Ok(R::Array(out))
 }
+/// Hash writes that can change the stored value directly. `None` leaves the
+/// command to the copying path. Hashes with field deadlines always take it.
+fn in_place(
+    name: &str,
+    k: &[u8],
+    a: &Args,
+    s: &mut (impl Dataset + ?Sized),
+) -> Result<Option<R>, R> {
+    let Some(Entry {
+        data: Data::Hash(old),
+        ..
+    }) = s.view(k).filter(|e| !e.has_extras())
+    else {
+        return Ok(None);
+    };
+    let (updates, reply) = match name {
+        "HDEL" => {
+            let fields = &a[1..];
+            if !fields.iter().any(|f| old.contains_key(f)) {
+                return Ok(Some(R::Int(0)));
+            }
+            if old.len() <= fields.len() {
+                return Ok(None);
+            }
+            let Some(Data::Hash(m)) = s.edit(k) else {
+                return Ok(None);
+            };
+            let count = fields.iter().filter(|f| m.remove(*f).is_some()).count();
+            return Ok(Some(R::number(count)));
+        }
+        "HINCRBY" | "HINCRBYFLOAT" => {
+            let (value, reply) = increment(name, old, a)?;
+            (vec![(a[1].clone(), value)], Some(reply))
+        }
+        "HSETNX" if old.contains_key(&a[1]) => return Ok(Some(R::Int(0))),
+        "HSET" | "HMSET" | "HSETNX" => (
+            a[1..]
+                .chunks_exact(2)
+                .map(|p| (p[0].clone(), p[1].clone()))
+                .collect(),
+            (name == "HMSET").then_some(OK),
+        ),
+        _ => return Ok(None),
+    };
+    let Some(Data::Hash(m)) = s.edit(k) else {
+        return Ok(None);
+    };
+    let before = m.len();
+    m.extend(updates);
+    Ok(Some(reply.unwrap_or_else(|| R::number(m.len() - before))))
+}
+/// The stored form and the reply for `HINCRBY` and `HINCRBYFLOAT`.
+fn increment(name: &str, m: &Hash, a: &Args) -> Result<(Vec<u8>, R), R> {
+    if name == "HINCRBY" {
+        let x = m.get(&a[1]).map_or(Ok(0), |b| {
+            num(b).map_err(|_| R::err("ERR hash value is not an integer"))
+        })?;
+        let y = x
+            .checked_add(num(&a[2])?)
+            .ok_or_else(|| R::err("ERR increment or decrement would overflow"))?;
+        return Ok((y.to_string().into_bytes(), R::Int(y)));
+    }
+    let x = m.get(&a[1]).map_or(Ok(0.0), |b| {
+        float(b).map_err(|_| R::err("ERR hash value is not a float"))
+    })?;
+    if !x.is_finite() {
+        return Err(R::err("ERR hash value is not a float"));
+    }
+    let delta = float(&a[2])?;
+    if !delta.is_finite() {
+        return Err(R::err("ERR value is not a finite float"));
+    }
+    let y = x + delta;
+    if !y.is_finite() {
+        return Err(R::err("ERR increment would produce NaN or Infinity"));
+    }
+    let out = format_float(y).into_bytes();
+    Ok((out.clone(), R::Bulk(out)))
+}
 mod ext;
 
 pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Result<R, R> {
@@ -268,6 +347,9 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
     if name == "HPERSIST" {
         return persist_command(a, s, t);
     }
+    if let Some(reply) = in_place(name, k, a, s)? {
+        return Ok(reply);
+    }
     let (mut entry, _) = load(s, k)?;
     let mut field_ttls = entry.take_field_ttls();
     let Data::Hash(m) = &mut entry.data else {
@@ -291,34 +373,10 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
             }
             R::number(count)
         }
-        "HINCRBY" => {
-            let x = m.get(&a[1]).map_or(Ok(0), |b| {
-                num(b).map_err(|_| R::err("ERR hash value is not an integer"))
-            })?;
-            let y = x
-                .checked_add(num(&a[2])?)
-                .ok_or_else(|| R::err("ERR increment or decrement would overflow"))?;
-            m.insert(a[1].clone(), y.to_string().into_bytes());
-            R::Int(y)
-        }
-        "HINCRBYFLOAT" => {
-            let x = m.get(&a[1]).map_or(Ok(0.0), |b| {
-                float(b).map_err(|_| R::err("ERR hash value is not a float"))
-            })?;
-            if !x.is_finite() {
-                return Err(R::err("ERR hash value is not a float"));
-            }
-            let delta = float(&a[2])?;
-            if !delta.is_finite() {
-                return Err(R::err("ERR value is not a finite float"));
-            }
-            let y = x + delta;
-            if !y.is_finite() {
-                return Err(R::err("ERR increment would produce NaN or Infinity"));
-            }
-            let out = format_float(y).into_bytes();
-            m.insert(a[1].clone(), out.clone());
-            R::Bulk(out)
+        "HINCRBY" | "HINCRBYFLOAT" => {
+            let (value, reply) = increment(name, m, a)?;
+            m.insert(a[1].clone(), value);
+            reply
         }
         "HSET" | "HMSET" | "HSETNX" => {
             if name == "HSETNX" && m.contains_key(&a[1]) {

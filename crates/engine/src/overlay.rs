@@ -1,6 +1,7 @@
 use super::*;
 use rr_commands::Dataset;
 use rr_kernel::{Args, ClockState, TimeBounds};
+use rr_keyspace::Data;
 use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
@@ -30,6 +31,9 @@ pub struct Overlay<'a> {
 }
 pub enum Base<'a> {
     Local(&'a Store),
+    /// One write-locked shard whose changes need no journal or replica record,
+    /// so existing values may change in place. The flag records such a change.
+    Exclusive(&'a mut Store, bool),
     Reserved(&'a BTreeMap<usize, RwLockWriteGuard<'a, Store>>, usize),
 }
 impl Dataset for Overlay<'_> {
@@ -80,12 +84,57 @@ impl Dataset for Overlay<'_> {
         }
         self.changes.insert(id, v);
     }
+    fn edit(&mut self, k: &[u8]) -> Option<&mut Data> {
+        let id = self.editable(k)?;
+        self.writes += 1;
+        self.engine.touch_access(id.0, k);
+        if self.changes.contains_key(&id) {
+            return self
+                .changes
+                .get_mut(&id)?
+                .as_mut()
+                .map(|entry| &mut entry.data);
+        }
+        let Base::Exclusive(store, edited) = &mut self.base else {
+            return None;
+        };
+        let data = store.edit(id.0, k)?;
+        *edited = true;
+        Some(data)
+    }
+    fn edit_deadline(&mut self, k: &[u8], deadline: Option<i64>) -> bool {
+        let Some(id) = self.editable(k) else {
+            return false;
+        };
+        let done = if let Some(staged) = self.changes.get_mut(&id) {
+            staged.as_mut().is_some_and(|entry| {
+                entry.deadline = deadline;
+                true
+            })
+        } else if let Base::Exclusive(store, edited) = &mut self.base {
+            let done = store.edit_deadline(id.0, k, deadline);
+            *edited |= done;
+            done
+        } else {
+            false
+        };
+        if done {
+            self.writes += 1;
+            self.engine.touch_access(id.0, k);
+        }
+        done
+    }
     fn keys(&mut self, all: bool) -> Vec<(u8, Vec<u8>)> {
         let db = (!all).then_some(self.db);
         let t = self.now;
         let raw = self.bounded && !self.clock_trusted;
-        let mut keys: HashSet<Id> = match self.base {
-            Base::Local(s) => {
+        let mut keys: HashSet<Id> = match &self.base {
+            Base::Local(_) | Base::Exclusive(..) => {
+                let s: &Store = match &self.base {
+                    Base::Exclusive(s, _) => s,
+                    Base::Local(s) => s,
+                    Base::Reserved(..) => unreachable!(),
+                };
                 if raw {
                     s.raw_keys(db).into_iter().collect()
                 } else {
@@ -232,6 +281,21 @@ fn clock_dependent(op: &Op) -> bool {
     }
 }
 impl Overlay<'_> {
+    /// The id of a visible value that `edit` may borrow. Values with per-field
+    /// state, and writes a script excludes from replication or the AOF, keep the
+    /// staged path.
+    fn editable(&self, k: &[u8]) -> Option<Id> {
+        if self.current_prop != 3 || !self.write_props.is_empty() {
+            return None;
+        }
+        let id = (self.db, k.to_vec());
+        if !self.changes.contains_key(&id) && !matches!(self.base, Base::Exclusive(..)) {
+            return None;
+        }
+        let entry = self.raw_entry(&id)?;
+        let visible = (self.bounded && !self.clock_trusted) || entry.alive(self.now);
+        (visible && !entry.has_extras()).then_some(id)
+    }
     fn untrusted(&self) -> Reply {
         Reply::Error(rr_kernel::ClockError::Untrusted(self.clock_state).to_string())
     }
@@ -239,9 +303,10 @@ impl Overlay<'_> {
         if let Some(e) = self.changes.get(id) {
             return e.as_ref();
         }
-        match self.base {
+        match &self.base {
             Base::Local(s) => s.raw_get(id),
-            Base::Reserved(w, n) => w[&owner(id, n)].raw_get(id),
+            Base::Exclusive(s, _) => s.raw_get(id),
+            Base::Reserved(w, n) => w[&owner(id, *n)].raw_get(id),
         }
     }
     fn has_deadlines(&self) -> bool {
@@ -253,8 +318,9 @@ impl Overlay<'_> {
         {
             return true;
         }
-        match self.base {
+        match &self.base {
             Base::Local(s) => s.has_deadlines(),
+            Base::Exclusive(s, _) => s.has_deadlines(),
             Base::Reserved(w, _) => w.values().any(|guard| guard.has_deadlines()),
         }
     }

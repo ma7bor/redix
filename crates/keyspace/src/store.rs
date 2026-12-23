@@ -403,6 +403,55 @@ impl Store {
     pub fn needs_sweep(&self) -> bool {
         self.cold.as_ref().is_some_and(|c| !c.deadlines.is_empty())
     }
+    fn touch(&mut self, db: u8, key: &[u8]) {
+        self.changes = self.changes.wrapping_add(1);
+        if let Some(cold) = self.cold.as_mut()
+            && !cold.watches.is_empty()
+            && let Some(a) = cold
+                .watches
+                .remove(&(db, key.to_vec()))
+                .and_then(|w| w.upgrade())
+        {
+            a.store(true, Ordering::Release);
+        }
+    }
+    /// Borrow a live value for an in-place change and count that change.
+    ///
+    /// Returns `None` for small strings, which are cheap to replace, and for
+    /// entries with per-field state. A value still shared with a snapshot or an
+    /// unsent reply is copied first, so those keep the version they captured.
+    pub fn edit(&mut self, db: u8, key: &[u8]) -> Option<&mut Data> {
+        let hash = rr_kernel::key_hash(db, key);
+        let pos = self.values.find(db, key, hash)?;
+        self.values.slot_mut(pos).shared_mut()?;
+        self.touch(db, key);
+        self.maybe_free_cold();
+        let entry = self.values.slot_mut(pos).shared_mut()?;
+        Some(&mut Arc::make_mut(entry).data)
+    }
+    /// Change only the deadline of a live value, under the rules of [`Self::edit`].
+    pub fn edit_deadline(&mut self, db: u8, key: &[u8], deadline: Option<i64>) -> bool {
+        let hash = rr_kernel::key_hash(db, key);
+        let Some(pos) = self.values.find(db, key, hash) else {
+            return false;
+        };
+        let Some(entry) = self.values.slot_mut(pos).shared_mut() else {
+            return false;
+        };
+        let old = std::mem::replace(&mut Arc::make_mut(entry).deadline, deadline);
+        self.touch(db, key);
+        if old.is_some() || deadline.is_some() {
+            let cold = self.cold.get_or_insert_with(Default::default);
+            if let Some(d) = old {
+                cold.deadlines.remove(&(d, (db, key.to_vec())));
+            }
+            if let Some(d) = deadline {
+                cold.deadlines.insert((d, (db, key.to_vec())));
+            }
+        }
+        self.maybe_free_cold();
+        true
+    }
     pub fn replace(&mut self, k: Id, v: Option<Entry>) {
         if let Some(cold) = self.cold.as_mut()
             && let Some(a) = cold.watches.remove(&k).and_then(|w| w.upgrade())
@@ -707,6 +756,16 @@ impl Slot {
                     unreachable!()
                 };
                 Some(bytes)
+            }
+            _ => None,
+        }
+    }
+
+    /// The shared entry behind this slot, unless it carries per-field state.
+    fn shared_mut(&mut self) -> Option<&mut Arc<Entry>> {
+        match self {
+            Self::Shared { entry, .. } | Self::LongShared { entry, .. } if !entry.has_extras() => {
+                Some(entry)
             }
             _ => None,
         }

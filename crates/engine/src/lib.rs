@@ -448,13 +448,13 @@ impl Connection {
     }
     fn single_view(
         &self,
-        store: &Store,
+        base: Base<'_>,
         db: u8,
         user: &str,
         op: &Op,
         acl_prechecked: bool,
         clock_view: clock::ClockView,
-    ) -> (Reply, Changes) {
+    ) -> (Reply, Changes, bool) {
         let t = clock_view.now();
         let mut view = Overlay {
             db,
@@ -464,7 +464,7 @@ impl Connection {
             clock_trusted: clock_view.trusted,
             clock_state: clock_view.state,
             loading: clock_view.loading,
-            base: Base::Local(store),
+            base,
             changes: Changes::new(),
             writes: 0,
             current_prop: 3,
@@ -481,7 +481,8 @@ impl Connection {
             acl_prechecked,
         };
         let reply = view.apply(op);
-        (reply, view.changes)
+        let edited = matches!(view.base, Base::Exclusive(_, true));
+        (reply, view.changes, edited)
     }
     fn execute_single(
         &mut self,
@@ -505,8 +506,9 @@ impl Connection {
                     Some(_) => Reply::err(WRONGTYPE),
                 };
             }
-            let (reply, changes) =
-                self.single_view(&guard, db, user, &op, acl_prechecked, clock_view);
+            let base = Base::Local(&guard);
+            let (reply, changes, _) =
+                self.single_view(base, db, user, &op, acl_prechecked, clock_view);
             debug_assert!(changes.is_empty());
             return reply;
         }
@@ -537,14 +539,22 @@ impl Connection {
             self.engine.notify_change();
             return rr_kernel::OK;
         }
-        let (reply, changes) = self.single_view(&*s, db, user, &op, acl_prechecked, clock_view);
+        // A replica's first full sync subscribes under every shard's read guard,
+        // so it cannot slip in between this check and the change below.
+        let base = if self.engine.feed.active() {
+            Base::Local(s)
+        } else {
+            Base::Exclusive(s, false)
+        };
+        let (reply, changes, edited) =
+            self.single_view(base, db, user, &op, acl_prechecked, clock_view);
         let mut published = None;
         if !changes.is_empty() && self.engine.feed.active() {
             let frame = rr_persistence::aof::encode(&changes);
             self.engine.feed.publish(frame);
             published = Some(self.engine.feed.offset());
         }
-        let changed = !changes.is_empty();
+        let changed = edited || !changes.is_empty();
         for (k, v) in changes {
             s.replace(k, v);
         }

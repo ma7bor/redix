@@ -123,9 +123,81 @@ fn parse_where(b: &[u8]) -> Result<bool, R> {
         Err(R::err(SYNTAX))
     }
 }
+/// List writes that can change the stored value directly. `None` leaves the
+/// command to the copying path, which also handles every error reply.
+fn in_place(name: &str, k: &[u8], a: &Args, s: &mut (impl Dataset + ?Sized)) -> Option<R> {
+    let Data::List(old) = &s.view(k)?.data else {
+        return None;
+    };
+    let len = old.len();
+    let left = name.starts_with('L');
+    match name {
+        "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" => {
+            let Data::List(m) = s.edit(k)? else {
+                return None;
+            };
+            for x in &a[1..] {
+                if left {
+                    m.push_front(x.clone())
+                } else {
+                    m.push_back(x.clone())
+                }
+            }
+            Some(R::number(m.len()))
+        }
+        "LPOP" | "RPOP" => {
+            let count = match a.get(1) {
+                Some(raw) => usize::try_from(num(raw).ok()?).ok()?,
+                None => 1,
+            };
+            if count == 0 || count >= len {
+                return None;
+            }
+            let Data::List(m) = s.edit(k)? else {
+                return None;
+            };
+            let mut items = (0..count)
+                .filter_map(|_| if left { m.pop_front() } else { m.pop_back() })
+                .map(R::Bulk);
+            if a.len() == 2 {
+                Some(R::Array(items.collect()))
+            } else {
+                items.next()
+            }
+        }
+        "LSET" => {
+            let i = num(&a[1]).ok()?;
+            let i = usize::try_from(if i < 0 { i + len as i64 } else { i }).ok()?;
+            if i >= len {
+                return None;
+            }
+            let Data::List(m) = s.edit(k)? else {
+                return None;
+            };
+            m[i] = a[2].clone();
+            Some(OK)
+        }
+        "LTRIM" => {
+            let range = span(len, num(&a[1]).ok()?, num(&a[2]).ok()?);
+            if range.is_empty() {
+                return None;
+            }
+            let Data::List(m) = s.edit(k)? else {
+                return None;
+            };
+            m.truncate(range.end);
+            m.drain(..range.start);
+            Some(OK)
+        }
+        _ => None,
+    }
+}
 fn run_single(name: &str, k: &[u8], a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R, R> {
     if matches!(name, "LLEN" | "LRANGE" | "LINDEX") {
         return read(name, a, s);
+    }
+    if let Some(reply) = in_place(name, k, a, s) {
+        return Ok(reply);
     }
     // Redis rejects a bad LINSERT position before it looks up the key.
     let before = if name == "LINSERT" {

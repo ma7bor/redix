@@ -209,3 +209,25 @@ fn small_overwrites_retire_outsized_allocations() {
     assert!(matches!(value, SmallBytes::Inline { .. }));
     assert_eq!(value.as_slice(), &[4; 64]);
 }
+
+#[test]
+fn an_in_place_edit_leaves_an_earlier_snapshot_unchanged() {
+    use std::collections::VecDeque;
+    let mut store = Store::default();
+    let list = VecDeque::from([b"a".to_vec(), b"b".to_vec()]);
+    store.replace((0, b"k".to_vec()), Some(Entry::new(Data::List(list))));
+    let image = store.image();
+    let Some(Data::List(live)) = store.edit(0, b"k") else {
+        panic!("a list is editable")
+    };
+    live.pop_front();
+    assert!(store.edit_deadline(0, b"k", Some(5)));
+    let len = |entry: &Entry| match &entry.data {
+        Data::List(m) => (m.len(), entry.deadline),
+        _ => unreachable!(),
+    };
+    assert_eq!(image.iter().map(|(_, e)| len(e)).next(), Some((2, None)));
+    assert_eq!(store.lookup(0, b"k").map(len), Some((1, Some(5))));
+    assert!(store.sweep(6) > 0);
+    assert!(store.lookup(0, b"k").is_none());
+}

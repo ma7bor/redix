@@ -15,6 +15,19 @@ pub trait Dataset {
         self.view_db(db, k).cloned()
     }
     fn put_db(&mut self, db: u8, k: &[u8], v: Option<Entry>);
+    /// Borrow an existing value to change it in place, instead of copying it
+    /// with `get` and storing the copy with `put`. Counts as a write.
+    ///
+    /// `None` means the caller must use `get` and `put`. Callers check types
+    /// and arguments first, and must never leave a collection empty: a command
+    /// that fails after this call cannot be undone.
+    fn edit(&mut self, _k: &[u8]) -> Option<&mut Data> {
+        None
+    }
+    /// Like [`Self::edit`], for the deadline. Returns whether it was changed.
+    fn edit_deadline(&mut self, _k: &[u8], _deadline: Option<i64>) -> bool {
+        false
+    }
     fn keys(&mut self, all: bool) -> Vec<(u8, Bytes)>;
     fn remove_db_key(&mut self, db: u8, k: Bytes);
     fn db(&self) -> u8;

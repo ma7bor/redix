@@ -120,6 +120,104 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
         _ => run_mut(name, k, a, s, t),
     }
 }
+fn random_members(m: &Set, a: &Args, t: i64) -> Result<R, R> {
+    if a.len() == 2 {
+        let count = num(&a[1])?;
+        if m.is_empty() || count == 0 {
+            return Ok(R::Array(vec![]));
+        }
+        let items: Vec<_> = m.iter().collect();
+        let len = items.len();
+        let start = (t.unsigned_abs() as usize) % len;
+        if count > 0 {
+            let take = (count as usize).min(len);
+            return Ok(R::Array(
+                (0..take)
+                    .map(|i| R::Bulk(items[(start + i) % len].clone()))
+                    .collect(),
+            ));
+        }
+        let total = usize::try_from(count.unsigned_abs()).map_err(|_| R::err(INT))?;
+        if total > 16 << 20 {
+            return Err(R::err("ERR count is out of range"));
+        }
+        return Ok(R::Array(
+            (0..total)
+                .map(|i| R::Bulk(items[(start + i) % len].clone()))
+                .collect(),
+        ));
+    }
+    if m.is_empty() {
+        return Ok(R::Null);
+    }
+    let items: Vec<_> = m.iter().collect();
+    Ok(R::Bulk(
+        items[(t.unsigned_abs() as usize) % items.len()].clone(),
+    ))
+}
+/// Set writes that can change the stored value directly. `None` leaves the
+/// command to the copying path. Sets with member deadlines always take it.
+fn in_place(name: &str, k: &[u8], a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Option<R> {
+    let entry = s.view(k).filter(|e| !e.has_extras())?;
+    let Data::Set(old) = &entry.data else {
+        return None;
+    };
+    let members = &a[1..];
+    match name {
+        "SADD" => {
+            if members.iter().all(|x| old.contains(x)) {
+                return Some(R::Int(0));
+            }
+            let Data::Set(m) = s.edit(k)? else {
+                return None;
+            };
+            let count = members.iter().filter(|x| m.insert(x.to_vec())).count();
+            Some(R::number(count))
+        }
+        "SREM" => {
+            if !members.iter().any(|x| old.contains(x)) {
+                return Some(R::Int(0));
+            }
+            if old.len() <= members.len() {
+                return None;
+            }
+            let Data::Set(m) = s.edit(k)? else {
+                return None;
+            };
+            Some(R::number(members.iter().filter(|x| m.remove(*x)).count()))
+        }
+        "SPOP" => {
+            let count = match a.get(1) {
+                Some(raw) => usize::try_from(num(raw).ok()?).ok()?,
+                None => 1,
+            };
+            if count == 0 || count >= old.len() {
+                return None;
+            }
+            let start = (t.unsigned_abs() as usize) % old.len();
+            let picked: Vec<_> = old
+                .iter()
+                .skip(start)
+                .chain(old)
+                .take(count)
+                .cloned()
+                .collect();
+            let Data::Set(m) = s.edit(k)? else {
+                return None;
+            };
+            for x in &picked {
+                m.remove(x);
+            }
+            let mut picked = picked.into_iter().map(R::Bulk);
+            if a.len() == 2 {
+                Some(R::Array(picked.collect()))
+            } else {
+                picked.next()
+            }
+        }
+        _ => None,
+    }
+}
 fn run_mut(
     name: &str,
     k: &[u8],
@@ -129,6 +227,16 @@ fn run_mut(
 ) -> Result<R, R> {
     if matches!(name, "SCARD" | "SISMEMBER" | "SMISMEMBER" | "SMEMBERS") {
         return read(name, a, s, t);
+    }
+    if name == "SRANDMEMBER"
+        && let Some(Entry {
+            data: Data::Set(m), ..
+        }) = s.view(k).filter(|e| !e.has_extras())
+    {
+        return random_members(m, a, t);
+    }
+    if let Some(reply) = in_place(name, k, a, s, t) {
+        return Ok(reply);
     }
     let (mut m, deadline, exists, mut ttls) = load(s, k)?;
     match name {
@@ -190,41 +298,7 @@ fn run_mut(
                 }
             }
         }
-        "SRANDMEMBER" => {
-            if a.len() == 2 {
-                let count = num(&a[1])?;
-                if !exists || m.is_empty() || count == 0 {
-                    return Ok(R::Array(vec![]));
-                }
-                let items: Vec<_> = m.iter().cloned().collect();
-                let len = items.len();
-                let start = (t.unsigned_abs() as usize) % len;
-                if count > 0 {
-                    let take = (count as usize).min(len);
-                    return Ok(R::Array(
-                        (0..take)
-                            .map(|i| R::Bulk(items[(start + i) % len].clone()))
-                            .collect(),
-                    ));
-                }
-                let total = usize::try_from(count.unsigned_abs()).map_err(|_| R::err(INT))?;
-                if total > 16 << 20 {
-                    return Err(R::err("ERR count is out of range"));
-                }
-                return Ok(R::Array(
-                    (0..total)
-                        .map(|i| R::Bulk(items[(start + i) % len].clone()))
-                        .collect(),
-                ));
-            }
-            if !exists || m.is_empty() {
-                return Ok(R::Null);
-            }
-            let items: Vec<_> = m.iter().collect();
-            Ok(R::Bulk(
-                items[(t.unsigned_abs() as usize) % items.len()].clone(),
-            ))
-        }
+        "SRANDMEMBER" => random_members(&m, a, t),
         "SMOVE" => {
             let source = &a[0];
             let dest = &a[1];

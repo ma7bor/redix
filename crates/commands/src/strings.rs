@@ -23,6 +23,16 @@ fn write_string(s: &mut (impl Dataset + ?Sized), k: &[u8], b: Vec<u8>, deadline:
         Some(Entry::with_deadline(Data::String(b.into()), deadline)),
     )
 }
+/// Change the deadline of a key known to exist, without copying its value when
+/// the dataset allows that.
+fn set_deadline(s: &mut (impl Dataset + ?Sized), k: &[u8], deadline: Option<i64>) {
+    if !s.edit_deadline(k, deadline)
+        && let Some(mut entry) = s.get(k)
+    {
+        entry.deadline = deadline;
+        s.put(k, Some(entry));
+    }
+}
 pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Result<R, R> {
     let k = &a[0];
     if name == "SET" && a.len() == 2 {
@@ -84,10 +94,10 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
     let tb = s.time_bounds();
     let (now, latest) = tb.map_or((t, t), |b| (b.earliest_ms, b.latest_ms));
     let bounded = tb.is_some();
-    let old = s.get(k);
-    let ttl = old.as_ref().and_then(|x| x.deadline);
-    let exists = old.is_some();
     let syntax = || R::err(SYNTAX);
+    // These never touch the value itself, so they only borrow it.
+    let ttl = s.view(k).map(|x| x.deadline);
+    let (ttl, exists) = (ttl.flatten(), ttl.is_some());
     match name {
         "TTL" | "PTTL" | "EXPIRETIME" | "PEXPIRETIME" => {
             let Some(d) = ttl else {
@@ -116,13 +126,11 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
             }));
         }
         "PERSIST" => {
-            if let Some(mut v) = old
-                && v.deadline.take().is_some()
-            {
-                s.put(k, Some(v));
-                return Ok(R::Int(1));
+            if ttl.is_none() {
+                return Ok(R::Int(0));
             }
-            return Ok(R::Int(0));
+            set_deadline(s, k, None);
+            return Ok(R::Int(1));
         }
         "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" => {
             let raw_ttl = num(&a[1])?;
@@ -136,18 +144,20 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
                 Some(b"LT") => ttl.is_none_or(|x| d < x),
                 _ => return Err(syntax()),
             };
-            if condition && let Some(mut v) = old {
-                if relative && raw_ttl <= 0 {
-                    s.put(k, None);
-                    return Ok(R::Int(1));
-                }
-                v.deadline = Some(d);
-                let alive = v.alive(now);
-                s.put(k, alive.then_some(v));
-                return Ok(R::Int(1));
+            if !condition || !exists {
+                return Ok(R::Int(0));
             }
-            return Ok(R::Int(0));
+            if (relative && raw_ttl <= 0) || d < now {
+                s.put(k, None);
+            } else {
+                set_deadline(s, k, Some(d));
+            }
+            return Ok(R::Int(1));
         }
+        _ => {}
+    }
+    let old = s.get(k);
+    match name {
         "DELEX" => {
             let pass = match &a[1..] {
                 [] => true,

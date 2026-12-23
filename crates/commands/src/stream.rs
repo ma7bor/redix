@@ -1,6 +1,7 @@
 use crate::operation::*;
 use rr_kernel::{Args, OK, Reply as R};
 use rr_keyspace::{ConsumerGroup, ConsumerState, Data, Entry, Pending, StreamData, StreamId};
+use std::ops::Bound;
 fn invalid_id() -> R {
     R::err("ERR Invalid stream ID specified as stream command argument")
 }
@@ -56,6 +57,30 @@ fn load(s: &mut (impl Dataset + ?Sized), k: &[u8]) -> Result<(StreamData, Option
         _ => Err(R::err(WRONG)),
     }
 }
+/// Borrow a stream for reading.
+fn view<'a>(s: &'a (impl Dataset + ?Sized), k: &[u8]) -> Result<Option<&'a StreamData>, R> {
+    match s.view(k).map(|e| &e.data) {
+        None => Ok(None),
+        Some(Data::Stream(st)) => Ok(Some(st)),
+        Some(_) => Err(R::err(WRONG)),
+    }
+}
+/// Change an existing stream, in place when the dataset allows it.
+fn update<T>(
+    s: &mut (impl Dataset + ?Sized),
+    k: &[u8],
+    change: impl FnOnce(&mut StreamData) -> T,
+) -> Result<T, R> {
+    if view(s, k)?.is_some()
+        && let Some(Data::Stream(st)) = s.edit(k)
+    {
+        return Ok(change(st));
+    }
+    let (mut st, deadline, _) = load(s, k)?;
+    let out = change(&mut st);
+    save(s, k, st, deadline);
+    Ok(out)
+}
 fn save(s: &mut (impl Dataset + ?Sized), k: &[u8], st: StreamData, deadline: Option<i64>) {
     s.put(
         k,
@@ -79,41 +104,38 @@ fn parse_count(a: &[u8]) -> Result<usize, R> {
 pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Result<R, R> {
     match name {
         "XADD" => xadd(a, s, t),
-        "XLEN" => {
-            let (st, _, _) = load(s, &a[0])?;
-            Ok(R::number(st.entries.len()))
-        }
+        "XLEN" => Ok(R::number(view(s, &a[0])?.map_or(0, |st| st.entries.len()))),
         "XRANGE" | "XREVRANGE" => xrange(name == "XREVRANGE", a, s),
         "XDEL" => {
             let mut ids = vec![];
             for raw in &a[1..] {
                 ids.push(parse_strict_id(raw, 0)?);
             }
-            let (mut st, deadline, exists) = load(s, &a[0])?;
-            if !exists {
+            let Some(st) = view(s, &a[0])? else {
+                return Ok(R::Int(0));
+            };
+            if !ids.iter().any(|id| st.entries.contains_key(id)) {
                 return Ok(R::Int(0));
             }
-            let mut removed = 0;
-            for id in ids {
-                if st.entries.remove(&id).is_some() {
-                    removed += 1;
-                    if id > st.max_deleted_id {
-                        st.max_deleted_id = id;
+            let removed = update(s, &a[0], |st| {
+                let mut removed = 0;
+                for id in ids {
+                    if st.entries.remove(&id).is_some() {
+                        removed += 1;
+                        st.max_deleted_id = st.max_deleted_id.max(id);
                     }
                 }
-            }
-            if removed > 0 {
-                save(s, &a[0], st, deadline);
-            }
+                removed
+            })?;
             Ok(R::number(removed))
         }
         "XTRIM" => {
-            let (mut st, deadline, exists) = load(s, &a[0])?;
-            let removed = trim_stream(&mut st, a, 1)?;
-            if exists && removed > 0 {
-                save(s, &a[0], st, deadline);
+            let st = view(s, &a[0])?;
+            let trim = Trim::parse(a, 1)?;
+            if !st.is_some_and(|st| trim.applies(st)) {
+                return Ok(R::Int(0));
             }
-            Ok(R::number(removed))
+            Ok(R::number(update(s, &a[0], |st| trim.apply(st))?))
         }
         "XREAD" => xread(a, s, false, None),
         "XGROUP" => xgroup(a, s, t),
@@ -135,8 +157,7 @@ fn xadd(a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Result<R, R> {
     let k = &a[0];
     let mut i = 1;
     let mut nomkstream = false;
-    let mut maxlen: Option<usize> = None;
-    let mut minid: Option<StreamId> = None;
+    let mut trim = Trim::default();
     while i < a.len() {
         let opt = a[i].to_ascii_uppercase();
         match opt.as_slice() {
@@ -153,13 +174,13 @@ fn xadd(a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Result<R, R> {
                 j += 1;
                 if opt == b"MAXLEN" {
                     let n = num(threshold)?;
-                    maxlen = Some(
+                    trim.maxlen = Some(
                         usize::try_from(n)
                             .map_err(|_| R::err("ERR value is out of range, must be positive"))?,
                     );
                 } else {
                     let (id, _) = parse_id_range(threshold, false)?;
-                    minid = Some(id);
+                    trim.minid = Some(id);
                 }
                 if a.get(j).is_some_and(|x| x.eq_ignore_ascii_case(b"LIMIT")) {
                     let _ = num(a.get(j + 1).ok_or_else(|| R::err(SYNTAX))?)?;
@@ -176,24 +197,25 @@ fn xadd(a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Result<R, R> {
     if fields_args.is_empty() || !fields_args.len().is_multiple_of(2) {
         return Err(R::err("ERR wrong number of arguments for 'xadd' command"));
     }
-    let (mut st, deadline, exists) = load(s, k)?;
-    if nomkstream && !exists {
+    let old = view(s, k)?;
+    if nomkstream && old.is_none() {
         return Ok(R::Null);
     }
+    let last_id = old.map_or_else(StreamId::default, |st| st.last_id);
     let latest = s.time_bounds().map_or(t, |b| b.latest_ms);
     let id = if id_tok == b"*" {
-        let ms = (latest.max(0) as u64).max(st.last_id.ms);
-        let seq = if ms == st.last_id.ms {
-            st.last_id.seq.checked_add(1).ok_or_else(invalid_id)?
+        let ms = (latest.max(0) as u64).max(last_id.ms);
+        let seq = if ms == last_id.ms {
+            last_id.seq.checked_add(1).ok_or_else(invalid_id)?
         } else {
             0
         };
         StreamId { ms, seq }
     } else if let Some(prefix) = id_tok.strip_suffix(b"-*") {
         let ms = parse_u64(prefix).ok_or_else(invalid_id)?;
-        let seq = if ms == st.last_id.ms {
-            st.last_id.seq.checked_add(1).ok_or_else(invalid_id)?
-        } else if ms > st.last_id.ms {
+        let seq = if ms == last_id.ms {
+            last_id.seq.checked_add(1).ok_or_else(invalid_id)?
+        } else if ms > last_id.ms {
             0
         } else {
             return Err(R::err(
@@ -208,7 +230,7 @@ fn xadd(a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Result<R, R> {
                 "ERR The ID specified in XADD must be greater than 0-0",
             ));
         }
-        if id <= st.last_id {
+        if id <= last_id {
             return Err(R::err(
                 "ERR The ID specified in XADD is equal or smaller than the target stream top item",
             ));
@@ -219,90 +241,76 @@ fn xadd(a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Result<R, R> {
     for p in fields_args.chunks_exact(2) {
         fields.push((p[0].clone(), p[1].clone()));
     }
-    st.entries.insert(id, fields);
-    st.last_id = id;
-    st.entries_added += 1;
-    if let Some(n) = maxlen {
-        while st.entries.len() > n {
-            let first = *st.entries.keys().next().unwrap();
-            st.entries.remove(&first);
-            if first > st.max_deleted_id {
-                st.max_deleted_id = first;
-            }
-        }
-    }
-    if let Some(minid) = minid {
-        while let Some((&first, _)) = st.entries.iter().next() {
-            if first < minid {
-                st.entries.remove(&first);
-                if first > st.max_deleted_id {
-                    st.max_deleted_id = first;
-                }
-            } else {
-                break;
-            }
-        }
-    }
-    save(s, k, st, deadline);
+    update(s, k, |st| {
+        st.entries.insert(id, fields);
+        st.last_id = id;
+        st.entries_added += 1;
+        trim.apply(st);
+    })?;
     Ok(R::Bulk(fmt_id(id)))
 }
-fn trim_stream(st: &mut StreamData, a: &Args, start: usize) -> Result<usize, R> {
-    let opt = a
-        .get(start)
-        .ok_or_else(|| R::err(SYNTAX))?
-        .to_ascii_uppercase();
-    let mut j = start + 1;
-    if j < a.len() && (a[j] == b"=" || a[j] == b"~") {
+/// `MAXLEN` and `MINID` limits, as given to `XADD` and `XTRIM`.
+#[derive(Default)]
+struct Trim {
+    maxlen: Option<usize>,
+    minid: Option<StreamId>,
+}
+impl Trim {
+    /// Parse the limit that must fill the rest of an `XTRIM` command.
+    fn parse(a: &Args, start: usize) -> Result<Self, R> {
+        let opt = a
+            .get(start)
+            .ok_or_else(|| R::err(SYNTAX))?
+            .to_ascii_uppercase();
+        let mut j = start + 1;
+        if j < a.len() && (a[j] == b"=" || a[j] == b"~") {
+            j += 1;
+        }
+        let threshold = a.get(j).ok_or_else(|| R::err(SYNTAX))?;
         j += 1;
-    }
-    let threshold = a.get(j).ok_or_else(|| R::err(SYNTAX))?;
-    j += 1;
-    let mut maxlen = None;
-    let mut minid = None;
-    match opt.as_slice() {
-        b"MAXLEN" => {
-            let n = num(threshold)?;
-            maxlen = Some(
-                usize::try_from(n)
-                    .map_err(|_| R::err("ERR value is out of range, must be positive"))?,
-            );
-        }
-        b"MINID" => {
-            let (id, _) = parse_id_range(threshold, false)?;
-            minid = Some(id);
-        }
-        _ => return Err(R::err(SYNTAX)),
-    }
-    if a.get(j).is_some_and(|x| x.eq_ignore_ascii_case(b"LIMIT")) {
-        let _ = num(a.get(j + 1).ok_or_else(|| R::err(SYNTAX))?)?;
-        j += 2;
-    }
-    if j != a.len() {
-        return Err(R::err(SYNTAX));
-    }
-    let before = st.entries.len();
-    if let Some(n) = maxlen {
-        while st.entries.len() > n {
-            let first = *st.entries.keys().next().unwrap();
-            st.entries.remove(&first);
-            if first > st.max_deleted_id {
-                st.max_deleted_id = first;
+        let mut trim = Self::default();
+        match opt.as_slice() {
+            b"MAXLEN" => {
+                let n = num(threshold)?;
+                trim.maxlen = Some(
+                    usize::try_from(n)
+                        .map_err(|_| R::err("ERR value is out of range, must be positive"))?,
+                );
             }
+            b"MINID" => {
+                let (id, _) = parse_id_range(threshold, false)?;
+                trim.minid = Some(id);
+            }
+            _ => return Err(R::err(SYNTAX)),
         }
+        if a.get(j).is_some_and(|x| x.eq_ignore_ascii_case(b"LIMIT")) {
+            let _ = num(a.get(j + 1).ok_or_else(|| R::err(SYNTAX))?)?;
+            j += 2;
+        }
+        if j != a.len() {
+            return Err(R::err(SYNTAX));
+        }
+        Ok(trim)
     }
-    if let Some(minid) = minid {
-        while let Some((&first, _)) = st.entries.iter().next() {
-            if first < minid {
-                st.entries.remove(&first);
-                if first > st.max_deleted_id {
-                    st.max_deleted_id = first;
-                }
-            } else {
+    /// Whether the oldest entry is outside the limits.
+    fn applies(&self, st: &StreamData) -> bool {
+        self.maxlen.is_some_and(|n| st.entries.len() > n)
+            || st
+                .entries
+                .first_key_value()
+                .is_some_and(|(first, _)| self.minid.is_some_and(|minid| *first < minid))
+    }
+    /// Drop the oldest entries until the limits hold, and count them.
+    fn apply(&self, st: &mut StreamData) -> usize {
+        let before = st.entries.len();
+        while self.applies(st) {
+            let Some((first, _)) = st.entries.pop_first() else {
                 break;
-            }
+            };
+            st.max_deleted_id = st.max_deleted_id.max(first);
         }
+        before - st.entries.len()
     }
-    Ok(before - st.entries.len())
 }
 fn xrange(rev: bool, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R, R> {
     let (from_arg, to_arg) = if rev { (&a[2], &a[1]) } else { (&a[1], &a[2]) };
@@ -319,35 +327,31 @@ fn xrange(rev: bool, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R, R> 
             return Err(R::err(SYNTAX));
         }
     }
-    let (st, _, _) = load(s, &a[0])?;
-    let mut rows: Vec<_> = st
-        .entries
-        .into_iter()
-        .filter(|(id, _)| {
-            let above = if start_excl {
-                *id > start_id
-            } else {
-                *id >= start_id
-            };
-            let below = if end_excl {
-                *id < end_id
-            } else {
-                *id <= end_id
-            };
-            above && below
-        })
-        .collect();
-    if rev {
-        rows.reverse();
-    }
-    if let Some(c) = count {
-        rows.truncate(c);
-    }
-    Ok(R::Array(
-        rows.into_iter()
-            .map(|(id, f)| entry_reply(id, &f))
-            .collect(),
-    ))
+    let empty = StreamData::default();
+    let st = view(s, &a[0])?.unwrap_or(&empty);
+    let above = |id: &StreamId| *id > start_id || (!start_excl && *id == start_id);
+    let below = |id: &StreamId| *id < end_id || (!end_excl && *id == end_id);
+    let limit = count.unwrap_or(usize::MAX);
+    let row = |(id, f): (&StreamId, &Vec<_>)| entry_reply(*id, f);
+    let rows = if rev {
+        st.entries
+            .range(..=end_id)
+            .rev()
+            .skip_while(|(id, _)| !below(id))
+            .take_while(|(id, _)| above(id))
+            .take(limit)
+            .map(row)
+            .collect()
+    } else {
+        st.entries
+            .range(start_id..)
+            .skip_while(|(id, _)| !above(id))
+            .take_while(|(id, _)| below(id))
+            .take(limit)
+            .map(row)
+            .collect()
+    };
+    Ok(R::Array(rows))
 }
 fn xread(a: &Args, s: &mut (impl Dataset + ?Sized), _group: bool, _g: Option<()>) -> Result<R, R> {
     let mut i = 0;
@@ -392,28 +396,21 @@ fn xread(a: &Args, s: &mut (impl Dataset + ?Sized), _group: bool, _g: Option<()>
     }
     let mut result = vec![];
     for (key, spec) in keys.iter().zip(parsed_ids) {
-        let (st, _, _) = load(s, key)?;
+        let Some(st) = view(s, key)? else {
+            continue;
+        };
         let after = match spec {
             None => st.last_id,
             Some(id) => id,
         };
-        let mut rows: Vec<_> = st
+        let rows: Vec<_> = st
             .entries
-            .into_iter()
-            .filter(|(id, _)| *id > after)
+            .range((Bound::Excluded(after), Bound::Unbounded))
+            .take(count.unwrap_or(usize::MAX))
+            .map(|(id, f)| entry_reply(*id, f))
             .collect();
-        if let Some(c) = count {
-            rows.truncate(c);
-        }
         if !rows.is_empty() {
-            result.push(R::Array(vec![
-                R::Bulk(key.clone()),
-                R::Array(
-                    rows.into_iter()
-                        .map(|(id, f)| entry_reply(id, &f))
-                        .collect(),
-                ),
-            ]));
+            result.push(R::Array(vec![R::Bulk(key.clone()), R::Array(rows)]));
         }
     }
     if result.is_empty() {

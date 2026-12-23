@@ -360,6 +360,7 @@ impl Overlay<'_> {
         let mut raw = Vec::new();
         match &self.base {
             Base::Local(store) => collect_store(store, &self.changes, &mut raw),
+            Base::Exclusive(store, _) => collect_store(store, &self.changes, &mut raw),
             Base::Reserved(guards, _) => {
                 for guard in guards.values() {
                     collect_store(guard, &self.changes, &mut raw);
