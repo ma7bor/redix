@@ -14,8 +14,27 @@ pub use tls::{listen_tls, listen_tls_with_limit, server_config};
 
 pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
 
+/// Data-path handle for a connected socket.
+///
+/// `TcpStream` always calls `recv`/`send`, whose socket-specific argument
+/// handling costs about 1,000 more kernel instructions per request batch on
+/// macOS than plain `read`/`write`. A `File` over the same socket uses those.
+#[cfg(unix)]
+type SocketIo = std::fs::File;
+#[cfg(not(unix))]
+type SocketIo = TcpStream;
+
+fn socket_io(stream: &TcpStream) -> io::Result<SocketIo> {
+    let stream = stream.try_clone()?;
+    #[cfg(unix)]
+    let stream = SocketIo::from(std::os::fd::OwnedFd::from(stream));
+    Ok(stream)
+}
+
 struct OutboundInner {
+    /// Control handle: shutdown and connection takeover.
     stream: TcpStream,
+    io: SocketIo,
     push_lock: Mutex<()>,
     push_used: AtomicBool,
     proto: AtomicU8,
@@ -46,7 +65,7 @@ impl Outbound {
         let encoded = write(&mut buf, p, &reply).is_ok();
         if encoded {
             let _guard = self.0.push_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if (&self.0.stream).write_all(&buf).is_ok() {
+            if (&self.0.io).write_all(&buf).is_ok() {
                 return;
             }
             let _ = self.0.stream.shutdown(Shutdown::Both);
@@ -116,6 +135,10 @@ impl Output {
     pub fn buffered_bytes(&self) -> usize {
         self.bytes.len().saturating_add(self.shared_bytes)
     }
+    #[inline]
+    pub fn needs_flush(&self) -> bool {
+        self.buffered_bytes() >= MID_CHUNK_FLUSH_BYTES
+    }
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty() && self.shared.is_empty()
     }
@@ -124,7 +147,7 @@ impl Output {
         self.shared.clear();
         self.shared_bytes = 0;
         if self.bytes.capacity() > MAX_RETAINED_BUF {
-            self.bytes = Vec::with_capacity(32 * 1024);
+            self.bytes = Vec::new();
         }
         if self.shared.capacity() > 64 {
             self.shared = Vec::new();
@@ -142,7 +165,7 @@ impl Write for Output {
 }
 #[cold]
 #[inline(never)]
-fn write_vectored_drain(mut out: &TcpStream, data: &mut Output) -> io::Result<()> {
+fn write_vectored_drain(mut out: impl Write, data: &mut Output) -> io::Result<()> {
     let mut bytes_cursor = 0usize;
     let mut shared_idx = 0usize;
     let mut shared_off = 0usize;
@@ -245,9 +268,9 @@ fn flushes_locked(outbound: &Outbound, data: &mut Output) -> io::Result<()> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let result = if data.shared.is_empty() {
-        (&outbound.0.stream).write_all(&data.bytes)
+        (&outbound.0.io).write_all(&data.bytes)
     } else {
-        write_vectored_drain(&outbound.0.stream, data)
+        write_vectored_drain(&outbound.0.io, data)
     };
     data.clear();
     if result.is_err() {
@@ -269,9 +292,9 @@ fn flushes(outbound: &Outbound, data: &mut Output) -> io::Result<()> {
         return flushes_locked(outbound, data);
     }
     let result = if data.shared.is_empty() {
-        (&outbound.0.stream).write_all(&data.bytes)
+        (&outbound.0.io).write_all(&data.bytes)
     } else {
-        write_vectored_drain(&outbound.0.stream, data)
+        write_vectored_drain(&outbound.0.io, data)
     };
     data.clear();
     if result.is_err() {
@@ -365,7 +388,7 @@ fn process_chunk<C: Client>(
     while cursor < chunk.len() {
         if let Some(next) = client.fast_requests(chunk, cursor, p, output)? {
             cursor = next;
-            if output.buffered_bytes() >= MID_CHUNK_FLUSH_BYTES {
+            if output.needs_flush() {
                 flush_mid_chunk(outbound, output)?;
             }
             continue;
@@ -373,7 +396,7 @@ fn process_chunk<C: Client>(
         match process_slow_frame(chunk, cursor, client, p, output, proto, &outbound.0.stream)? {
             FrameAction::Next(next) => {
                 cursor = next;
-                if output.buffered_bytes() >= MID_CHUNK_FLUSH_BYTES {
+                if output.needs_flush() {
                     flush_mid_chunk(outbound, output)?;
                 }
             }
@@ -384,74 +407,90 @@ fn process_chunk<C: Client>(
     Ok((Step::Continue, cursor))
 }
 
+// Small clients keep only a small initialized receive window. A full read
+// grows it for pipelines. Only a single unfinished frame can grow past READ_WINDOW.
+const INITIAL_READ: usize = 2 * 1024;
+const READ_WINDOW: usize = 32 * 1024;
+const MAX_FRAME_BUFFER: usize = 64 * 1024 * 1024;
+
+struct Input {
+    bytes: Vec<u8>,
+    filled: usize,
+}
+
+impl Input {
+    fn new() -> Self {
+        Self {
+            bytes: vec![0; INITIAL_READ],
+            filled: 0,
+        }
+    }
+
+    #[inline]
+    fn receive(&mut self, mut reader: impl Read) -> io::Result<bool> {
+        let end = self.bytes.len().min(self.filled + READ_WINDOW);
+        let n = loop {
+            match reader.read(&mut self.bytes[self.filled..end]) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => break result?,
+            }
+        };
+        self.filled += n;
+        Ok(n != 0)
+    }
+
+    #[inline]
+    fn consume(&mut self, cursor: usize) -> io::Result<()> {
+        let full = self.filled == self.bytes.len();
+        if cursor != 0 && cursor < self.filled {
+            self.bytes.copy_within(cursor..self.filled, 0);
+        }
+        self.filled -= cursor;
+        if full && (self.bytes.len() < READ_WINDOW || cursor == 0) {
+            if self.bytes.len() == MAX_FRAME_BUFFER {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "pipeline buffer limit",
+                ));
+            }
+            self.bytes.resize(self.bytes.len() * 2, 0);
+        } else if self.bytes.len() > MAX_RETAINED_BUF && self.filled < READ_WINDOW {
+            // Keep even a fragmented next frame, without pinning a jumbo allocation.
+            let mut small = vec![0; READ_WINDOW];
+            small[..self.filled].copy_from_slice(&self.bytes[..self.filled]);
+            self.bytes = small;
+        }
+        Ok(())
+    }
+}
+
 fn serve(socket: TcpStream, mut client: impl Client) -> io::Result<()> {
     socket.set_nodelay(true)?;
     let outbound = Outbound(Arc::new(OutboundInner {
+        io: socket_io(&socket)?,
         stream: socket,
         push_lock: Mutex::new(()),
         push_used: AtomicBool::new(false),
         proto: AtomicU8::new(2),
     }));
     client.attach(outbound.clone());
-    const MAX_BUF: usize = 64 * 1024 * 1024;
-    let mut input: Vec<u8> = Vec::new();
-    let mut output = Output::new(4 * 1024);
-    let mut scratch = [0u8; 32 * 1024];
+    let mut input = Input::new();
+    let mut output = Output::new(512);
     let mut p = Protocol::Resp2;
     let result = (|| -> io::Result<()> {
-        loop {
-            let n = (&outbound.0.stream).read(&mut scratch)?;
-            if n == 0 {
-                break;
-            }
-            let step = if input.is_empty() {
-                let (step, cursor) = process_chunk(
-                    &scratch[..n],
-                    &mut client,
-                    &mut p,
-                    &mut output,
-                    &outbound.0.proto,
-                    &outbound,
-                )?;
-                if matches!(step, Step::Continue) && cursor < n {
-                    let rem = n - cursor;
-                    input.reserve(rem.max(32 * 1024));
-                    input.extend_from_slice(&scratch[cursor..n]);
-                }
-                step
-            } else {
-                if input.len().saturating_add(n) > MAX_BUF {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "pipeline buffer limit",
-                    ));
-                }
-                input.extend_from_slice(&scratch[..n]);
-                let (step, cursor) = process_chunk(
-                    &input,
-                    &mut client,
-                    &mut p,
-                    &mut output,
-                    &outbound.0.proto,
-                    &outbound,
-                )?;
-                if matches!(step, Step::Continue) {
-                    if cursor == input.len() {
-                        input.clear();
-                        if input.capacity() > MAX_RETAINED_BUF {
-                            input = Vec::new();
-                        }
-                    } else if cursor > 0 {
-                        input.drain(..cursor);
-                    }
-                }
-                step
-            };
+        while input.receive(&outbound.0.io)? {
+            let (step, cursor) = process_chunk(
+                &input.bytes[..input.filled],
+                &mut client,
+                &mut p,
+                &mut output,
+                &outbound.0.proto,
+                &outbound,
+            )?;
             match step {
                 Step::ProtocolError => {
                     let _ = write(&mut output, p, &Reply::err("ERR Protocol error"));
                     let _ = flushes(&outbound, &mut output);
-                    input.clear();
                     let _ = outbound.0.stream.shutdown(Shutdown::Both);
                     return Ok(());
                 }
@@ -459,7 +498,10 @@ fn serve(socket: TcpStream, mut client: impl Client) -> io::Result<()> {
                     flushes(&outbound, &mut output)?;
                     break;
                 }
-                Step::Continue => flushes(&outbound, &mut output)?,
+                Step::Continue => {
+                    flushes(&outbound, &mut output)?;
+                    input.consume(cursor)?;
+                }
             }
         }
         Ok(())
@@ -515,6 +557,70 @@ pub fn listen_with_limit<C: Client + Send + 'static>(
 mod tests {
     use super::*;
     use std::{io::Read, net::TcpListener, time::Duration};
+
+    #[test]
+    fn fragmented_input_grows_then_releases_capacity_with_a_partial_tail() {
+        let mut input = Input::new();
+        let mut wire = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$300000\r\n".to_vec();
+        wire.extend_from_slice(&[0, 13, 10].repeat(100_000));
+        wire.extend_from_slice(b"\r\n*2\r");
+        let mut src = wire.as_slice();
+        while !src.is_empty() {
+            assert!(input.receive(&mut src).unwrap());
+            if !src.is_empty() {
+                assert!(rr_resp::parse_fast_get_set(&input.bytes[..input.filled], 0).is_none());
+                input.consume(0).unwrap();
+            }
+        }
+        assert!(input.bytes.capacity() > MAX_RETAINED_BUF);
+        let Some(rr_resp::FastFrame::Set { value, next, .. }) =
+            rr_resp::parse_fast_get_set(&input.bytes[..input.filled], 0)
+        else {
+            panic!("incomplete SET")
+        };
+        assert_eq!(value.len(), 300_000);
+        assert!(value.chunks_exact(3).all(|v| v == [0, 13, 10]));
+        input.consume(next).unwrap();
+        assert!(input.bytes.capacity() <= READ_WINDOW);
+        assert_eq!(&input.bytes[..input.filled], b"*2\r");
+        assert!(input.receive(&b"\n$3\r\nGET\r\n$1\r\nk\r\n"[..]).unwrap());
+        assert!(
+            matches!(rr_resp::parse_fast_get_set(&input.bytes[..input.filled], 0),
+            Some(rr_resp::FastFrame::Get {key:b"k", next}) if next == input.filled)
+        );
+    }
+
+    #[test]
+    fn socket_io_shares_the_connection_and_reports_a_closed_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let io = socket_io(&server).unwrap();
+        (&io).write_all(b"pong").unwrap();
+        client.write_all(b"ping").unwrap();
+        let mut buf = [0; 4];
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"pong");
+        (&io).read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+        // Shutdown through the control handle must end reads and fail writes
+        // with an error, not a SIGPIPE.
+        server.shutdown(Shutdown::Both).unwrap();
+        assert_eq!((&io).read(&mut buf).unwrap(), 0);
+        assert!((&io).write_all(b"late").is_err());
+    }
+
+    #[test]
+    fn small_pipelines_reuse_one_receive_buffer() {
+        let mut input = Input::new();
+        let start = input.bytes.as_ptr();
+        for _ in 0..4 {
+            assert!(input.receive(&[1; 1500][..]).unwrap());
+            input.consume(1500).unwrap();
+            assert_eq!(input.bytes.as_ptr(), start);
+            assert_eq!(input.bytes.len(), INITIAL_READ);
+        }
+    }
 
     #[test]
     fn output_vectored_drain_releases_shared_arcs_and_retires_oversized_capacity() {

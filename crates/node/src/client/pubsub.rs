@@ -3,38 +3,68 @@ use super::*;
 impl Client {
     pub(super) fn sync_acl_subs(&self) {
         let mut st = self.acl_state.lock().unwrap_or_else(|e| e.into_inner());
-        st.channels = self.channels.union(&self.shard_channels).cloned().collect();
-        st.patterns = self.patterns.clone();
-        if st.channels.is_empty() && st.patterns.is_empty() {
-            st.provenance.clear();
-        }
+        let Some(subs) = self.subs.as_deref().filter(|s| !s.is_empty()) else {
+            st.subs = None;
+            return;
+        };
+        let acl_subs = st.subs.get_or_insert_with(|| {
+            Box::new(super::super::admin::ClientAclSubs {
+                channels: BTreeSet::new(),
+                patterns: BTreeSet::new(),
+                provenance: BTreeSet::new(),
+            })
+        });
+        acl_subs.channels = subs.channels.union(&subs.shard_channels).cloned().collect();
+        acl_subs.patterns = subs.patterns.clone();
     }
     fn note_acl_sub(&self) {
         let mut st = self.acl_state.lock().unwrap_or_else(|e| e.into_inner());
-        st.provenance.insert(self.user.clone());
-        st.channels = self.channels.union(&self.shard_channels).cloned().collect();
-        st.patterns = self.patterns.clone();
+        let Some(subs) = self.subs.as_deref().filter(|s| !s.is_empty()) else {
+            st.subs = None;
+            return;
+        };
+        let acl_subs = st.subs.get_or_insert_with(|| {
+            Box::new(super::super::admin::ClientAclSubs {
+                channels: BTreeSet::new(),
+                patterns: BTreeSet::new(),
+                provenance: BTreeSet::new(),
+            })
+        });
+        acl_subs.provenance.insert(self.user.to_string());
+        acl_subs.channels = subs.channels.union(&subs.shard_channels).cloned().collect();
+        acl_subs.patterns = subs.patterns.clone();
     }
     pub(super) fn clear_subs(&mut self) {
         self.admin.unregister_client(self.id);
-        let pubsub = self.admin.engine.pubsub();
-        for c in std::mem::take(&mut self.shard_channels) {
-            self.admin.engine.shard_pubsub().unsubscribe(self.id, &c);
-        }
-        for c in std::mem::take(&mut self.channels) {
-            pubsub.unsubscribe(self.id, &c);
-        }
-        for p in std::mem::take(&mut self.patterns) {
-            pubsub.punsubscribe(self.id, &p);
+        if let Some(subs) = self.subs.take() {
+            let pubsub = self.admin.engine.pubsub();
+            for c in subs.shard_channels {
+                self.admin.engine.shard_pubsub().unsubscribe(self.id, &c);
+            }
+            for c in subs.channels {
+                pubsub.unsubscribe(self.id, &c);
+            }
+            for p in subs.patterns {
+                pubsub.punsubscribe(self.id, &p);
+            }
         }
         self.sync_acl_subs();
         self.refresh_fast_ok();
     }
-    fn total_subs(&self) -> i64 {
-        (self.channels.len() + self.patterns.len()) as i64
+    fn total_subs(subs: &ClientSubs) -> i64 {
+        (subs.channels.len() + subs.patterns.len()) as i64
     }
     fn confirmation(kind: &str, name: Reply, count: i64) -> Reply {
         Reply::Push(vec![Reply::bulk(kind), name, Reply::Int(count)])
+    }
+    fn ensure_sink(&mut self) -> Option<Arc<Sink>> {
+        if let Some(sink) = &self.sink {
+            return Some(sink.clone());
+        }
+        let outbound = self.outbound.clone()?;
+        let sink = Arc::new(Sink(outbound));
+        self.sink = Some(sink.clone());
+        Some(sink)
     }
     pub(super) fn pubsub_command(&mut self, name: &str, args: &Args) -> Option<Reply> {
         let shard = matches!(name, "SSUBSCRIBE" | "SUNSUBSCRIBE");
@@ -52,35 +82,38 @@ impl Client {
                         name.to_ascii_lowercase()
                     )));
                 }
-                let Some(sink) = self.sink.clone() else {
+                let Some(sink) = self.ensure_sink() else {
                     return Some(Reply::err("ERR pubsub unavailable"));
                 };
                 sink.mark_shared();
                 let sink: Arc<dyn PushSink> = sink;
+                let subs = self.subs.get_or_insert_with(Default::default);
                 let mut replies = vec![];
                 let is_pattern = name == "PSUBSCRIBE";
                 for item in &args[1..] {
                     if is_pattern {
                         pubsub.psubscribe(self.id, &sink, item);
-                        self.patterns.insert(item.clone());
+                        subs.patterns.insert(item.clone());
                     } else {
                         pubsub.subscribe(self.id, &sink, item);
                         if shard {
-                            self.shard_channels.insert(item.clone());
+                            subs.shard_channels.insert(item.clone());
                         } else {
-                            self.channels.insert(item.clone());
+                            subs.channels.insert(item.clone());
                         }
                     }
                     let count = if shard {
-                        self.shard_channels.len() as i64
+                        subs.shard_channels.len() as i64
                     } else {
-                        self.total_subs()
+                        Self::total_subs(subs)
                     };
                     replies.push(Self::confirmation(
                         if is_pattern {
                             "psubscribe"
+                        } else if shard {
+                            "ssubscribe"
                         } else {
-                            if shard { "ssubscribe" } else { "subscribe" }
+                            "subscribe"
                         },
                         Reply::Bulk(item.clone()),
                         count,
@@ -93,30 +126,33 @@ impl Client {
                 let is_pattern = name == "PUNSUBSCRIBE";
                 let requested: Vec<Vec<u8>> = if args.len() > 1 {
                     args[1..].to_vec()
-                } else if is_pattern {
-                    self.patterns.iter().cloned().collect()
-                } else {
-                    if shard {
-                        &self.shard_channels
+                } else if let Some(subs) = self.subs.as_deref() {
+                    if is_pattern {
+                        subs.patterns.iter().cloned().collect()
+                    } else if shard {
+                        subs.shard_channels.iter().cloned().collect()
                     } else {
-                        &self.channels
+                        subs.channels.iter().cloned().collect()
                     }
-                    .iter()
-                    .cloned()
-                    .collect()
+                } else {
+                    Vec::new()
                 };
                 let mut replies = vec![];
                 if requested.is_empty() {
-                    let count = if shard {
-                        self.shard_channels.len() as i64
-                    } else {
-                        self.total_subs()
-                    };
+                    let count = self.subs.as_deref().map_or(0, |subs| {
+                        if shard {
+                            subs.shard_channels.len() as i64
+                        } else {
+                            Self::total_subs(subs)
+                        }
+                    });
                     replies.push(Self::confirmation(
                         if is_pattern {
                             "punsubscribe"
+                        } else if shard {
+                            "sunsubscribe"
                         } else {
-                            if shard { "sunsubscribe" } else { "unsubscribe" }
+                            "unsubscribe"
                         },
                         Reply::Null,
                         count,
@@ -125,30 +161,41 @@ impl Client {
                     for item in requested {
                         if is_pattern {
                             pubsub.punsubscribe(self.id, &item);
-                            self.patterns.remove(&item);
+                            if let Some(subs) = self.subs.as_deref_mut() {
+                                subs.patterns.remove(&item);
+                            }
                         } else {
                             pubsub.unsubscribe(self.id, &item);
-                            if shard {
-                                self.shard_channels.remove(&item);
-                            } else {
-                                self.channels.remove(&item);
+                            if let Some(subs) = self.subs.as_deref_mut() {
+                                if shard {
+                                    subs.shard_channels.remove(&item);
+                                } else {
+                                    subs.channels.remove(&item);
+                                }
                             }
                         }
-                        let count = if shard {
-                            self.shard_channels.len() as i64
-                        } else {
-                            self.total_subs()
-                        };
+                        let count = self.subs.as_deref().map_or(0, |subs| {
+                            if shard {
+                                subs.shard_channels.len() as i64
+                            } else {
+                                Self::total_subs(subs)
+                            }
+                        });
                         replies.push(Self::confirmation(
                             if is_pattern {
                                 "punsubscribe"
+                            } else if shard {
+                                "sunsubscribe"
                             } else {
-                                if shard { "sunsubscribe" } else { "unsubscribe" }
+                                "unsubscribe"
                             },
                             Reply::Bulk(item),
                             count,
                         ));
                     }
+                }
+                if self.subs.as_deref().is_some_and(ClientSubs::is_empty) {
+                    self.subs = None;
                 }
                 self.sync_acl_subs();
                 Some(Reply::Multi(replies))

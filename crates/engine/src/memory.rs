@@ -152,11 +152,11 @@ impl Engine {
         let guards: Vec<_> = self.shards.iter().map(|s| s.read_guard()).collect();
         let mut total = 0u64;
         for guard in &guards {
-            for (id, entry) in guard.iter() {
-                if id.0 == locks::LEASE_DB {
+            for ((db, key), entry) in guard.iter() {
+                if db == locks::LEASE_DB {
                     continue;
                 }
-                total = total.saturating_add(entry_bytes(&id.1, entry) as u64);
+                total = total.saturating_add(entry_bytes(key, entry) as u64);
             }
         }
         self.used.store(total, Ordering::Release);
@@ -186,11 +186,11 @@ impl Engine {
         let mut total = 0u64;
         for shard in &self.shards {
             let guard = shard.read_guard();
-            for (id, entry) in guard.iter() {
-                if id.0 == locks::LEASE_DB {
+            for ((db, key), entry) in guard.iter() {
+                if db == locks::LEASE_DB {
                     continue;
                 }
-                total = total.saturating_add(entry_bytes(&id.1, entry) as u64);
+                total = total.saturating_add(entry_bytes(key, entry) as u64);
             }
         }
         total
@@ -311,13 +311,14 @@ struct Candidate {
 }
 
 fn collect_store(store: &Store, changes: &Changes, out: &mut Vec<RawCandidate>) {
-    for (id, entry) in store.iter() {
-        if changes.contains_key(id) {
+    for ((db, key), entry) in store.iter() {
+        let id = (db, key.to_vec());
+        if changes.contains_key(&id) {
             continue;
         }
         out.push(RawCandidate {
-            id: id.clone(),
-            bytes: entry_bytes(&id.1, entry),
+            id,
+            bytes: entry_bytes(key, entry),
             deadline: entry.deadline,
         });
     }

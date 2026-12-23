@@ -36,8 +36,8 @@ pub fn encode(changes: &HashMap<Id, Option<Entry>>) -> Vec<u8> {
                     frame(&mut v, &[b"SET", key, b""])
                 }
             }
-            Data::Hash(_) | Data::Set(_) if !entry.field_ttls.is_empty() => {
-                let payload = rr_rdb::encode_dump(&entry.data, &entry.field_ttls);
+            Data::Hash(_) | Data::Set(_) if entry.has_field_ttls() => {
+                let payload = rr_rdb::encode_dump(&entry.data, entry.field_ttls());
                 frame(&mut v, &[b"RESTORE", key, b"0", &payload, b"REPLACE"]);
             }
             Data::Hash(m) => {
@@ -67,7 +67,7 @@ pub fn encode(changes: &HashMap<Id, Option<Entry>>) -> Vec<u8> {
             | Data::Gcra(_)
             | Data::Bitmap { .. }
             | Data::Module { .. } => {
-                let payload = rr_rdb::encode_dump(&entry.data, &entry.field_ttls);
+                let payload = rr_rdb::encode_dump(&entry.data, entry.field_ttls());
                 frame(&mut v, &[b"RESTORE", key, b"0", &payload, b"REPLACE"]);
             }
         }

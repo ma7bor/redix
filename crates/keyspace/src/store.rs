@@ -1,6 +1,7 @@
 use crate::SmallBytes;
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{
         Arc, Weak,
@@ -89,36 +90,162 @@ pub enum Data {
     Bitmap { byte_len: u64, payload: Vec<u8> },
     Module { id: u64, body: Vec<u8> },
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct EntryExtras {
+    field_ttls: BTreeMap<Bytes, i64>,
+    attrs: Vec<Vec<u8>>,
+}
+static EMPTY_TTLS: BTreeMap<Bytes, i64> = BTreeMap::new();
+#[derive(Serialize)]
+struct EntryWireRef<'a> {
+    data: &'a Data,
+    deadline: Option<i64>,
+    field_ttls: &'a BTreeMap<Bytes, i64>,
+    attrs: &'a [Vec<u8>],
+}
+#[derive(Deserialize)]
+struct EntryWire {
+    data: Data,
+    deadline: Option<i64>,
+    #[serde(default)]
+    field_ttls: BTreeMap<Bytes, i64>,
+    #[serde(default)]
+    attrs: Vec<Vec<u8>>,
+}
+#[derive(Debug, Clone)]
 pub struct Entry {
     pub data: Data,
     pub deadline: Option<i64>,
-    #[serde(default)]
-    pub field_ttls: BTreeMap<Bytes, i64>,
-    #[serde(default)]
-    pub attrs: Vec<Vec<u8>>,
+    extras: Option<Box<EntryExtras>>,
+}
+const _: () = assert!(std::mem::size_of::<Entry>() == 96);
+impl Serialize for Entry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (field_ttls, attrs) = match self.extras.as_deref() {
+            Some(ex) => (&ex.field_ttls, ex.attrs.as_slice()),
+            None => (&EMPTY_TTLS, [].as_slice()),
+        };
+        EntryWireRef {
+            data: &self.data,
+            deadline: self.deadline,
+            field_ttls,
+            attrs,
+        }
+        .serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for Entry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = EntryWire::deserialize(deserializer)?;
+        Ok(Self::with_extras(
+            wire.data,
+            wire.deadline,
+            wire.field_ttls,
+            wire.attrs,
+        ))
+    }
 }
 impl Entry {
     pub fn new(data: Data) -> Self {
         Self {
             data,
             deadline: None,
-            field_ttls: BTreeMap::new(),
-            attrs: Vec::new(),
+            extras: None,
         }
     }
     pub fn with_deadline(data: Data, deadline: Option<i64>) -> Self {
         Self {
             data,
             deadline,
-            field_ttls: BTreeMap::new(),
-            attrs: Vec::new(),
+            extras: None,
         }
+    }
+    pub fn with_extras(
+        data: Data,
+        deadline: Option<i64>,
+        field_ttls: BTreeMap<Bytes, i64>,
+        attrs: Vec<Vec<u8>>,
+    ) -> Self {
+        let extras = if field_ttls.is_empty() && attrs.is_empty() {
+            None
+        } else {
+            Some(Box::new(EntryExtras { field_ttls, attrs }))
+        };
+        Self {
+            data,
+            deadline,
+            extras,
+        }
+    }
+    fn maybe_free_extras(&mut self) {
+        if self
+            .extras
+            .as_ref()
+            .is_some_and(|ex| ex.field_ttls.is_empty() && ex.attrs.is_empty())
+        {
+            self.extras = None;
+        }
+    }
+    #[inline]
+    pub fn field_ttls(&self) -> &BTreeMap<Bytes, i64> {
+        self.extras
+            .as_ref()
+            .map_or(&EMPTY_TTLS, |ex| &ex.field_ttls)
+    }
+    pub fn field_ttls_mut(&mut self) -> &mut BTreeMap<Bytes, i64> {
+        &mut self.extras.get_or_insert_with(Default::default).field_ttls
+    }
+    #[inline]
+    pub fn has_field_ttls(&self) -> bool {
+        self.extras
+            .as_ref()
+            .is_some_and(|ex| !ex.field_ttls.is_empty())
+    }
+    /// Move the deadlines out while a command edits the collection. A missing
+    /// metadata block stays unallocated for ordinary hash and set operations.
+    pub fn take_field_ttls(&mut self) -> BTreeMap<Bytes, i64> {
+        self.extras
+            .as_mut()
+            .map(|ex| std::mem::take(&mut ex.field_ttls))
+            .unwrap_or_default()
+    }
+    pub fn set_field_ttls(&mut self, ttls: BTreeMap<Bytes, i64>) {
+        if ttls.is_empty() {
+            if let Some(ex) = self.extras.as_mut() {
+                ex.field_ttls.clear();
+            }
+            self.maybe_free_extras();
+        } else {
+            self.extras.get_or_insert_with(Default::default).field_ttls = ttls;
+        }
+    }
+    pub fn retain_field_ttls(&mut self, f: impl FnMut(&Bytes, &mut i64) -> bool) {
+        if let Some(ex) = self.extras.as_mut() {
+            ex.field_ttls.retain(f);
+            self.maybe_free_extras();
+        }
+    }
+    #[inline]
+    pub fn attrs(&self) -> &[Vec<u8>] {
+        self.extras.as_ref().map_or(&[], |ex| ex.attrs.as_slice())
+    }
+    pub fn attrs_mut(&mut self) -> &mut Vec<Vec<u8>> {
+        &mut self.extras.get_or_insert_with(Default::default).attrs
+    }
+    #[inline]
+    pub fn has_extras(&self) -> bool {
+        self.extras
+            .as_ref()
+            .is_some_and(|ex| !ex.field_ttls.is_empty() || !ex.attrs.is_empty())
+    }
+    #[inline]
+    pub fn clear_extras(&mut self) {
+        self.extras = None;
     }
     pub fn alive(&self, now: i64) -> bool {
         self.deadline.is_none_or(|x| x >= now)
-            && (self.field_ttls.is_empty()
-                || !matches!(&self.data,Data::Set(m) if m.len()==self.field_ttls.len() && self.field_ttls.values().all(|x|*x<now)))
+            && (!self.has_field_ttls()
+                || !matches!(&self.data, Data::Set(m) if m.len() == self.field_ttls().len() && self.field_ttls().values().all(|x| *x < now)))
     }
 }
 pub struct Watch(Arc<AtomicBool>, Option<i64>);
@@ -150,7 +277,7 @@ struct StoreCold {
 
 // Keep the only per-overwrite counter first so it shares the shard's cache
 // line with the RwLock and table header; box cold watch/deadline collections
-// so Store fits in a single 64-byte line and Shard stays exactly 128 bytes.
+// so Store fits within 48 bytes and Shard stays exactly 64 bytes.
 #[repr(C)]
 #[derive(Default)]
 pub struct Store {
@@ -160,7 +287,7 @@ pub struct Store {
 }
 
 const _: () = assert!(std::mem::offset_of!(Store, changes) == 0);
-const _: () = assert!(std::mem::size_of::<Store>() <= 64);
+const _: () = assert!(std::mem::size_of::<Store>() <= 48);
 
 impl Store {
     fn maybe_free_cold(&mut self) {
@@ -185,7 +312,7 @@ impl Store {
             table: Arc::new(self.values.clone()),
         }
     }
-    pub fn iter(&self) -> impl Iterator<Item = (&Id, &Entry)> {
+    pub fn iter(&self) -> impl Iterator<Item = ((u8, &[u8]), &Entry)> {
         self.values.iter()
     }
     pub fn watch(&mut self, k: Id, t: i64) -> Watch {
@@ -211,9 +338,9 @@ impl Store {
                 break;
             }
             let hash = rr_kernel::key_hash(k.0, &k.1);
-            if let Some(entry) = self.values.remove_owned(&k, hash) {
+            if let Some(slot) = self.values.remove_owned(&k, hash) {
                 self.changes = self.changes.wrapping_add(1);
-                removed = removed.saturating_add(entry_bytes(&k.1, entry.as_ref()) as u64);
+                removed = removed.saturating_add(entry_bytes(&k.1, slot.entry()) as u64);
             }
         }
         if removed > 0 {
@@ -224,15 +351,15 @@ impl Store {
     pub fn keys(&self, db: Option<u8>, t: i64) -> Vec<Id> {
         self.values
             .iter()
-            .filter(|(k, v)| db.is_none_or(|d| d == k.0) && v.alive(t))
-            .map(|(k, _)| k.clone())
+            .filter(|((d, _), v)| db.is_none_or(|x| x == *d) && v.alive(t))
+            .map(|((d, k), _)| (d, k.to_vec()))
             .collect()
     }
     pub fn raw_keys(&self, db: Option<u8>) -> Vec<Id> {
         self.values
             .iter()
-            .filter(|(k, _)| db.is_none_or(|d| d == k.0))
-            .map(|(k, _)| k.clone())
+            .filter(|((d, _), _)| db.is_none_or(|x| x == *d))
+            .map(|((d, k), _)| (d, k.to_vec()))
             .collect()
     }
     pub fn get(&self, k: &Id, t: i64) -> Option<&Entry> {
@@ -271,7 +398,7 @@ impl Store {
     pub fn has_deadlines(&self) -> bool {
         self.values
             .iter()
-            .any(|(_, e)| e.deadline.is_some() || !e.field_ttls.is_empty())
+            .any(|(_, e)| e.deadline.is_some() || e.has_field_ttls())
     }
     pub fn needs_sweep(&self) -> bool {
         self.cold.as_ref().is_some_and(|c| !c.deadlines.is_empty())
@@ -289,12 +416,12 @@ impl Store {
                 let new_deadline = x.deadline;
                 if let Some(pos) = self.values.find(k.0, &k.1, hash) {
                     let slot = self.values.slot_mut(pos);
-                    if let Some(d) = slot.entry.as_ref().deadline
+                    if let Some(d) = slot.entry().deadline
                         && let Some(cold) = self.cold.as_mut()
                     {
                         cold.deadlines.remove(&(d, k.clone()));
                     }
-                    slot.entry.replace(x);
+                    slot.replace(x);
                     if let Some(d) = new_deadline {
                         self.cold
                             .get_or_insert_with(Default::default)
@@ -308,13 +435,13 @@ impl Store {
                             .deadlines
                             .insert((d, k.clone()));
                     }
-                    self.values.insert_new_owned(k, EntryRef::new(x), hash);
+                    self.values.insert_new(k.0, Cow::Owned(k.1), x, hash);
                 }
             }
             None => {
                 if let Some(old) = self.values.remove_owned(&k, hash) {
                     self.changes = self.changes.wrapping_add(1);
-                    if let Some(d) = old.as_ref().deadline
+                    if let Some(d) = old.entry().deadline
                         && let Some(cold) = self.cold.as_mut()
                     {
                         cold.deadlines.remove(&(d, k));
@@ -330,8 +457,7 @@ impl Store {
         if self.cold.is_none()
             && value.len() < rr_kernel::SHARED_REPLY_MIN
             && let Some(slot) = self.values.find_slot_mut(db, key, hash)
-            && let EntryRef::Inline { plain: true, entry } = &mut slot.entry
-            && let Data::String(existing) = &mut entry.data
+            && let Some(existing) = slot.plain_string_mut()
         {
             existing.overwrite(value);
             return;
@@ -351,21 +477,22 @@ impl Store {
         }
         if let Some(pos) = self.values.find(db, key, hash) {
             let slot = self.values.slot_mut(pos);
-            let old_deadline = slot.entry.as_ref().deadline;
+            let old_deadline = slot.entry().deadline;
             if let Some(d) = old_deadline
                 && let Some(cold) = self.cold.as_mut()
             {
-                cold.deadlines.remove(&(d, slot.key.clone()));
+                cold.deadlines.remove(&(d, (db, key.to_vec())));
             }
-            if value.len() < rr_kernel::SHARED_REPLY_MIN && slot.entry.reset_string(value) {
+            if value.len() < rr_kernel::SHARED_REPLY_MIN && slot.reset_string(value) {
                 self.maybe_free_cold();
                 return;
             }
-            slot.entry = EntryRef::new(Entry::new(Data::String(SmallBytes::from(value))));
+            slot.replace(Entry::new(Data::String(SmallBytes::from(value))));
         } else {
-            self.values.insert_new_owned(
-                (db, key.to_vec()),
-                EntryRef::new(Entry::new(Data::String(SmallBytes::from(value)))),
+            self.values.insert_new(
+                db,
+                Cow::Borrowed(key),
+                Entry::new(Data::String(SmallBytes::from(value))),
                 hash,
             );
         }
@@ -413,145 +540,255 @@ impl<'a> EntryLookup<'a> {
         }
     }
 }
+// Keep two slots per 64 bytes. A single discriminant records key storage
+// and value ownership, leaving room for a short key next to the pointer.
+const SHORT_KEY: usize = 20;
 #[derive(Clone)]
-#[repr(u8)]
-enum EntryRef {
-    Empty = 0,
-    Deleted = 1,
-    // The flag fits beside the discriminant in the existing 16-byte field.
-    // Only replace and reset_string can change the boxed entry's metadata.
-    Inline { plain: bool, entry: Box<Entry> } = 2,
-    Shared(Arc<Entry>) = 3,
+struct ShortKey {
+    len: u8,
+    bytes: [u8; SHORT_KEY],
 }
-const _: () = assert!(std::mem::size_of::<EntryRef>() == 16);
-impl EntryRef {
-    #[inline]
-    fn plain(entry: &Entry) -> bool {
-        entry.deadline.is_none() && entry.field_ttls.is_empty() && entry.attrs.is_empty()
+impl ShortKey {
+    fn new(key: &[u8]) -> Self {
+        let mut bytes = [0; SHORT_KEY];
+        bytes[..key.len()].copy_from_slice(key);
+        Self {
+            len: key.len() as u8,
+            bytes,
+        }
     }
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+    #[inline(always)]
+    fn matches(&self, key: &[u8]) -> bool {
+        key_eq(self.as_slice(), key)
+    }
+}
+
+/// Compare keys one 64-bit word at a time.
+///
+/// Array and slice equality compile to SSE instructions or a `memcmp` call.
+/// macOS on Intel restores vector state lazily, so the first vector
+/// instruction after a blocking read traps into the kernel. That costs about
+/// 0.4us per wakeup, more than the rest of a small request batch's lookups.
+#[inline(always)]
+fn key_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let word = |s: &[u8; 8]| u64::from_ne_bytes(*s);
+    if let (Some((a0, a1)), Some((b0, b1))) = (
+        a.first_chunk::<8>().zip(a.last_chunk::<8>()),
+        b.first_chunk::<8>().zip(b.last_chunk::<8>()),
+    ) && a.len() <= 16
+    {
+        // The two words overlap for lengths 8 through 15.
+        return word(a0) == word(b0) && word(a1) == word(b1);
+    }
+    let mut ac = a.chunks_exact(8);
+    let mut bc = b.chunks_exact(8);
+    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
+        if x.first_chunk().map(word) != y.first_chunk().map(word) {
+            return false;
+        }
+    }
+    ac.remainder()
+        .iter()
+        .zip(bc.remainder())
+        .all(|(x, y)| x == y)
+}
+
+#[derive(Clone)]
+#[repr(u8, align(32))]
+enum Slot {
+    Empty,
+    Deleted,
+    Inline {
+        db: u8,
+        plain: bool,
+        key: ShortKey,
+        entry: Box<Entry>,
+    },
+    LongInline {
+        db: u8,
+        plain: bool,
+        key: Box<[u8]>,
+        entry: Box<Entry>,
+    },
+    Shared {
+        db: u8,
+        key: ShortKey,
+        entry: Arc<Entry>,
+    },
+    LongShared {
+        db: u8,
+        key: Box<[u8]>,
+        entry: Arc<Entry>,
+    },
+}
+const _: () = assert!(std::mem::size_of::<Slot>() == 32);
+
+impl Slot {
+    fn new(db: u8, key: Cow<'_, [u8]>, value: Entry) -> Self {
+        let plain = value.deadline.is_none() && !value.has_extras();
+        let inline = Self::inline(&value);
+        if key.len() <= SHORT_KEY {
+            let key = ShortKey::new(&key);
+            if inline {
+                Self::Inline {
+                    db,
+                    plain,
+                    key,
+                    entry: Box::new(value),
+                }
+            } else {
+                Self::Shared {
+                    db,
+                    key,
+                    entry: Arc::new(value),
+                }
+            }
+        } else {
+            let key = key.into_owned().into_boxed_slice();
+            if inline {
+                Self::LongInline {
+                    db,
+                    plain,
+                    key,
+                    entry: Box::new(value),
+                }
+            } else {
+                Self::LongShared {
+                    db,
+                    key,
+                    entry: Arc::new(value),
+                }
+            }
+        }
+    }
+
     #[inline]
     fn inline(entry: &Entry) -> bool {
         matches!(&entry.data, Data::String(value) if value.len() < rr_kernel::SHARED_REPLY_MIN)
     }
-    #[inline]
-    fn new(entry: Entry) -> Self {
-        if Self::inline(&entry) {
-            Self::Inline {
-                plain: Self::plain(&entry),
-                entry: Box::new(entry),
+
+    #[inline(always)]
+    fn id(&self) -> Option<(u8, &[u8])> {
+        match self {
+            Self::Inline { db, key, .. } | Self::Shared { db, key, .. } => {
+                Some((*db, key.as_slice()))
             }
-        } else {
-            Self::Shared(Arc::new(entry))
+            Self::LongInline { db, key, .. } | Self::LongShared { db, key, .. } => Some((*db, key)),
+            Self::Empty | Self::Deleted => None,
         }
     }
-    #[inline]
-    fn as_ref(&self) -> &Entry {
+
+    #[inline(always)]
+    fn entry(&self) -> &Entry {
         match self {
-            Self::Inline { entry, .. } => entry,
-            Self::Shared(entry) => entry,
+            Self::Inline { entry, .. } | Self::LongInline { entry, .. } => entry,
+            Self::Shared { entry, .. } | Self::LongShared { entry, .. } => entry,
             Self::Empty | Self::Deleted => unreachable!(),
         }
     }
-    #[inline]
+
+    #[inline(always)]
+    fn plain_string_mut(&mut self) -> Option<&mut SmallBytes> {
+        match self {
+            Self::Inline {
+                plain: true, entry, ..
+            }
+            | Self::LongInline {
+                plain: true, entry, ..
+            } => {
+                let Data::String(bytes) = &mut entry.data else {
+                    unreachable!()
+                };
+                Some(bytes)
+            }
+            _ => None,
+        }
+    }
+
+    fn reset_string(&mut self, value: &[u8]) -> bool {
+        match self {
+            Self::Inline { entry, plain, .. } | Self::LongInline { entry, plain, .. } => {
+                let Data::String(bytes) = &mut entry.data else {
+                    unreachable!()
+                };
+                bytes.overwrite(value);
+                entry.deadline = None;
+                entry.clear_extras();
+                *plain = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn replace(&mut self, value: Entry) {
-        // Reclassify on size or type transitions. Large GET replies must
-        // share the Arc, and a return to small strings must regain inline SET.
-        if Self::inline(&value) {
-            if let Self::Inline { plain, entry } = self {
-                *plain = Self::plain(&value);
+        let inline = Self::inline(&value);
+        let plain = value.deadline.is_none() && !value.has_extras();
+        match self {
+            Self::Inline {
+                entry, plain: flag, ..
+            }
+            | Self::LongInline {
+                entry, plain: flag, ..
+            } if inline => {
+                *flag = plain;
                 **entry = value;
                 return;
             }
-        } else if let Self::Shared(entry) = self
-            && let Some(current) = Arc::get_mut(entry)
-        {
-            *current = value;
-            return;
+            Self::Shared { entry, .. } | Self::LongShared { entry, .. } if !inline => {
+                if let Some(current) = Arc::get_mut(entry) {
+                    *current = value;
+                } else {
+                    *entry = Arc::new(value);
+                }
+                return;
+            }
+            _ => {}
         }
-        *self = Self::new(value);
-    }
-    fn reset_string(&mut self, value: &[u8]) -> bool {
-        let Self::Inline { plain, entry } = self else {
-            return false;
+        // Move the key, including any heap allocation, across ownership changes.
+        *self = match std::mem::replace(self, Self::Empty) {
+            Self::Inline { db, key, .. } => Self::Shared {
+                db,
+                key,
+                entry: Arc::new(value),
+            },
+            Self::LongInline { db, key, .. } => Self::LongShared {
+                db,
+                key,
+                entry: Arc::new(value),
+            },
+            Self::Shared { db, key, .. } => Self::Inline {
+                db,
+                key,
+                plain,
+                entry: Box::new(value),
+            },
+            Self::LongShared { db, key, .. } => Self::LongInline {
+                db,
+                key,
+                plain,
+                entry: Box::new(value),
+            },
+            Self::Empty | Self::Deleted => unreachable!(),
         };
-        let Data::String(existing) = &mut entry.data else {
-            return false;
-        };
-        existing.overwrite(value);
-        entry.deadline = None;
-        entry.field_ttls.clear();
-        entry.attrs.clear();
-        *plain = true;
-        true
     }
 }
-#[derive(Clone)]
-#[repr(C, align(64))]
-struct Slot {
-    entry: EntryRef,
-    key: Id,
-    short_key: [u8; 16],
-}
-impl Slot {
-    #[inline]
-    const fn empty() -> Self {
-        Self {
-            entry: EntryRef::Empty,
-            key: (0, Vec::new()),
-            short_key: [0; 16],
-        }
-    }
-}
-#[inline(always)]
-fn slot_key_eq(slot: &Slot, key: &[u8]) -> bool {
-    let stored = &slot.key.1;
-    if stored.len() != key.len() {
-        return false;
-    }
-    if key.len() == 16 {
-        let a = u64::from_ne_bytes(slot.short_key[..8].try_into().unwrap());
-        let b = u64::from_ne_bytes(slot.short_key[8..].try_into().unwrap());
-        let x = u64::from_ne_bytes(key[..8].try_into().unwrap());
-        let y = u64::from_ne_bytes(key[8..].try_into().unwrap());
-        return a == x && b == y;
-    }
-    stored.as_slice() == key
-}
-type Cell = Slot;
-const _: () = assert!(std::mem::size_of::<Slot>() == 64);
-const _: () = assert!(std::mem::size_of::<Cell>() == 64);
-const _: () = assert!(std::mem::offset_of!(Slot, entry) == 0);
-const PAGE_MIN: usize = 8;
 
+const PAGE_MIN: usize = 8;
 #[derive(Clone, Default)]
 pub(crate) struct Page {
-    cells: Vec<Cell>,
-    len: usize,
-    tombstones: usize,
+    cells: Vec<Slot>,
+    len: u32,
+    tombstones: u32,
 }
 impl Page {
-    #[inline(always)]
-    fn find_slot_mut(&mut self, db: u8, key: &[u8], hash: u64) -> Option<&mut Slot> {
-        if self.cells.is_empty() {
-            return None;
-        }
-        let mask = self.cells.len() - 1;
-        let mut i = (hash >> 32) as usize & mask;
-        let pos = loop {
-            let slot = &self.cells[i];
-            match &slot.entry {
-                EntryRef::Empty => return None,
-                EntryRef::Deleted => {}
-                _ => {
-                    if slot.key.0 == db && slot_key_eq(slot, key) {
-                        break i;
-                    }
-                }
-            }
-            i = (i + 1) & mask;
-        };
-        Some(&mut self.cells[pos])
-    }
     #[inline(always)]
     fn find(&self, db: u8, key: &[u8], hash: u64) -> Option<usize> {
         if self.cells.is_empty() {
@@ -561,11 +798,16 @@ impl Page {
         let mut i = (hash >> 32) as usize & mask;
         loop {
             let slot = &self.cells[i];
-            match &slot.entry {
-                EntryRef::Empty => return None,
-                EntryRef::Deleted => {}
-                _ => {
-                    if slot.key.0 == db && slot_key_eq(slot, key) {
+            match slot {
+                Slot::Empty => return None,
+                Slot::Deleted => {}
+                Slot::Inline { db: d, key: k, .. } | Slot::Shared { db: d, key: k, .. } => {
+                    if *d == db && k.matches(key) {
+                        return Some(i);
+                    }
+                }
+                Slot::LongInline { db: d, key: k, .. } | Slot::LongShared { db: d, key: k, .. } => {
+                    if *d == db && key_eq(k, key) {
                         return Some(i);
                     }
                 }
@@ -573,52 +815,42 @@ impl Page {
             i = (i + 1) & mask;
         }
     }
+    #[inline(always)]
+    fn find_slot_mut(&mut self, db: u8, key: &[u8], hash: u64) -> Option<&mut Slot> {
+        let pos = self.find(db, key, hash)?;
+        Some(&mut self.cells[pos])
+    }
     #[inline]
     fn get_borrowed(&self, db: u8, key: &[u8], hash: u64) -> Option<&Entry> {
         let pos = self.find(db, key, hash)?;
-        Some(self.cells[pos].entry.as_ref())
-    }
-    #[inline(always)]
-    fn find_slot(&self, db: u8, key: &[u8], hash: u64) -> Option<&Slot> {
-        if self.cells.is_empty() {
-            return None;
-        }
-        let mask = self.cells.len() - 1;
-        let mut i = (hash >> 32) as usize & mask;
-        loop {
-            let slot = &self.cells[i];
-            match &slot.entry {
-                EntryRef::Empty => return None,
-                EntryRef::Deleted => {}
-                _ => {
-                    if slot.key.0 == db && slot_key_eq(slot, key) {
-                        return Some(slot);
-                    }
-                }
-            }
-            i = (i + 1) & mask;
-        }
+        Some(self.cells[pos].entry())
     }
     #[inline(always)]
     fn fast_lookup(&self, db: u8, key: &[u8], hash: u64) -> FastLookup<'_> {
-        let Some(slot) = self.find_slot(db, key, hash) else {
+        let Some(pos) = self.find(db, key, hash) else {
             return FastLookup::Missing;
         };
-        match &slot.entry {
-            EntryRef::Inline { plain: true, entry } => FastLookup::PlainInline(entry),
-            EntryRef::Inline { entry, .. } => FastLookup::Inline(entry),
-            EntryRef::Shared(entry) => FastLookup::Shared(entry),
-            EntryRef::Empty | EntryRef::Deleted => FastLookup::Missing,
+        match &self.cells[pos] {
+            Slot::Inline { plain, entry, .. } | Slot::LongInline { plain, entry, .. } => {
+                if *plain {
+                    FastLookup::PlainInline(entry)
+                } else {
+                    FastLookup::Inline(entry)
+                }
+            }
+            Slot::Shared { entry, .. } | Slot::LongShared { entry, .. } => {
+                FastLookup::Shared(entry)
+            }
+            Slot::Empty | Slot::Deleted => unreachable!(),
         }
     }
     #[inline(always)]
     fn lookup_handle(&self, db: u8, key: &[u8], hash: u64) -> Option<EntryLookup<'_>> {
-        let slot = self.find_slot(db, key, hash)?;
-        Some(match &slot.entry {
-            EntryRef::Inline { entry, .. } => EntryLookup::Inline(entry),
-            EntryRef::Shared(entry) => EntryLookup::Shared(entry),
-            EntryRef::Empty | EntryRef::Deleted => return None,
-        })
+        match self.fast_lookup(db, key, hash) {
+            FastLookup::Missing => None,
+            FastLookup::PlainInline(e) | FastLookup::Inline(e) => Some(EntryLookup::Inline(e)),
+            FastLookup::Shared(e) => Some(EntryLookup::Shared(e)),
+        }
     }
     #[inline]
     fn slot_mut(&mut self, pos: usize) -> &mut Slot {
@@ -626,12 +858,12 @@ impl Page {
     }
     fn grow(&mut self, capacity: usize) {
         let capacity = capacity.max(PAGE_MIN).next_power_of_two();
-        let old = std::mem::replace(&mut self.cells, vec![Slot::empty(); capacity]);
+        let old = std::mem::replace(&mut self.cells, vec![Slot::Empty; capacity]);
         self.len = 0;
         self.tombstones = 0;
         for slot in old {
-            if matches!(slot.entry, EntryRef::Inline { .. } | EntryRef::Shared(_)) {
-                let hash = rr_kernel::key_hash(slot.key.0, &slot.key.1);
+            if let Some((db, key)) = slot.id() {
+                let hash = rr_kernel::key_hash(db, key);
                 self.insert_no_grow(slot, hash);
             }
         }
@@ -640,29 +872,26 @@ impl Page {
         let mask = self.cells.len() - 1;
         let mut i = (hash >> 32) as usize & mask;
         loop {
-            match &self.cells[i].entry {
-                EntryRef::Empty => {
-                    self.cells[i] = slot;
-                    self.len += 1;
-                    return;
+            match self.cells[i] {
+                Slot::Empty => break,
+                Slot::Deleted => {
+                    self.tombstones -= 1;
+                    break;
                 }
-                EntryRef::Deleted => {
-                    self.cells[i] = slot;
-                    self.len += 1;
-                    self.tombstones = self.tombstones.saturating_sub(1);
-                    return;
-                }
-                EntryRef::Inline { .. } | EntryRef::Shared(_) => i = (i + 1) & mask,
+                _ => i = (i + 1) & mask,
             }
         }
+        self.cells[i] = slot;
+        self.len += 1;
     }
     fn ensure_capacity(&mut self) {
         if self.cells.is_empty() {
             self.grow(PAGE_MIN);
             return;
         }
-        if (self.len + self.tombstones + 1) * 4 >= self.cells.len() * 3 {
-            let target = if self.len * 2 >= self.cells.len() {
+        let used = self.len as usize + self.tombstones as usize + 1;
+        if used * 4 >= self.cells.len() * 3 {
+            let target = if (self.len as usize) * 2 >= self.cells.len() {
                 self.cells.len() * 2
             } else {
                 self.cells.len()
@@ -670,35 +899,26 @@ impl Page {
             self.grow(target);
         }
     }
-    fn insert_new_owned(&mut self, id: Id, entry: EntryRef, hash: u64) {
+    fn insert_new(&mut self, db: u8, key: Cow<'_, [u8]>, value: Entry, hash: u64) {
         self.ensure_capacity();
-        let mut short_key = [0u8; 16];
-        if id.1.len() == 16 {
-            short_key.copy_from_slice(&id.1);
-        }
-        self.insert_no_grow(
-            Slot {
-                entry,
-                key: id,
-                short_key,
-            },
-            hash,
-        );
+        self.insert_no_grow(Slot::new(db, key, value), hash);
     }
-    fn remove_owned(&mut self, id: &Id, hash: u64) -> Option<EntryRef> {
+    fn remove_owned(&mut self, id: &Id, hash: u64) -> Option<Slot> {
         let pos = self.find(id.0, &id.1, hash)?;
-        let prev = std::mem::replace(&mut self.cells[pos], Slot::empty());
-        self.cells[pos].entry = EntryRef::Deleted;
+        let prev = std::mem::replace(&mut self.cells[pos], Slot::Deleted);
         self.len -= 1;
         self.tombstones += 1;
-        Some(prev.entry)
+        // Retire a drained table after a bulk delete or expiry sweep. Keep
+        // the minimum page for repeated insert/delete of individual keys.
+        if self.len == 0 && self.cells.len() > PAGE_MIN {
+            *self = Self::default();
+        }
+        Some(prev)
     }
-    fn iter(&self) -> impl Iterator<Item = (&Id, &Entry)> {
-        self.cells.iter().filter_map(|slot| match &slot.entry {
-            EntryRef::Inline { entry, .. } => Some((&slot.key, entry.as_ref())),
-            EntryRef::Shared(entry) => Some((&slot.key, entry.as_ref())),
-            EntryRef::Empty | EntryRef::Deleted => None,
-        })
+    fn iter(&self) -> impl Iterator<Item = ((u8, &[u8]), &Entry)> {
+        self.cells
+            .iter()
+            .filter_map(|slot| Some((slot.id()?, slot.entry())))
     }
 }
 
@@ -707,7 +927,7 @@ pub struct Image {
     table: Arc<Page>,
 }
 impl Image {
-    pub fn iter(&self) -> impl Iterator<Item = (&Id, &Entry)> {
+    pub fn iter(&self) -> impl Iterator<Item = ((u8, &[u8]), &Entry)> {
         self.table.iter()
     }
 }
@@ -746,6 +966,53 @@ pub fn entry_bytes(key: &[u8], entry: &Entry) -> usize {
     data_bytes(&entry.data)
         + key.len()
         + 64
-        + entry.field_ttls.keys().map(|f| f.len() + 24).sum::<usize>()
-        + entry.attrs.len() * 24
+        + entry
+            .field_ttls()
+            .keys()
+            .map(|f| f.len() + 24)
+            .sum::<usize>()
+        + entry.attrs().len() * 24
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    #[test]
+    fn deleting_a_full_cluster_releases_the_table() {
+        let mut page = Page::default();
+        page.grow(128);
+        // Force collisions and wrap around the end of the page.
+        let hash = 127u64 << 32;
+        for i in 0..64u8 {
+            page.insert_new(
+                0,
+                Cow::Borrowed(&[i]),
+                Entry::new(Data::Gcra(i as u64)),
+                hash,
+            );
+        }
+        for i in 0..64u8 {
+            assert!(page.remove_owned(&(0, vec![i]), hash).is_some());
+            assert!(page.find(0, &[i], hash).is_none());
+        }
+        assert_eq!(page.cells.capacity(), 0);
+        assert_eq!(page.tombstones, 0);
+    }
+
+    #[test]
+    fn key_eq_matches_slice_equality_at_every_length_and_position() {
+        for len in 0..=40usize {
+            let a: Vec<u8> = (0..len as u8).collect();
+            assert!(key_eq(&a, &a.clone()));
+            for i in 0..len {
+                let mut b = a.clone();
+                b[i] ^= 0x80;
+                assert!(!key_eq(&a, &b), "len {len}, byte {i}");
+            }
+            let mut longer = a.clone();
+            longer.push(0);
+            assert!(!key_eq(&a, &longer));
+        }
+    }
 }

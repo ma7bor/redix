@@ -614,7 +614,7 @@ impl Connection {
             let has_gated = self.watched.keys().any(|(db, key)| {
                 engine
                     .get_entry(*db, key)
-                    .is_some_and(|e| e.deadline.is_some() || !e.field_ttls.is_empty())
+                    .is_some_and(|e| e.deadline.is_some() || e.has_field_ttls())
             });
             if has_gated {
                 return Reply::Error(

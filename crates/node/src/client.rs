@@ -54,11 +54,11 @@ struct ClientFlags {
 struct Adapter {
     conn: Connection,
     replica: Arc<AtomicBool>,
-    user: String,
+    user: Cow<'static, str>,
     acl: Arc<rr_engine::Acl>,
-    client_info: String,
+    id: u64,
     cluster: Option<Arc<cluster::Cluster>>,
-    flags: Arc<ClientFlags>,
+    flags: Option<Arc<ClientFlags>>,
 }
 impl Backend for Adapter {
     fn watch(&mut self, db: u8, keys: &[Vec<u8>]) {
@@ -68,7 +68,7 @@ impl Backend for Adapter {
         self.conn.clear()
     }
     fn run(&mut self, db: u8, ops: Vec<Op>, exec: bool) -> Reply {
-        let user = self.user.as_str();
+        let user = self.user.as_ref();
         if self.replica.load(Ordering::Acquire) && ops.iter().any(|op| !op.read_only()) {
             self.conn.clear();
             return Reply::err("READONLY You can't write against a read only replica.");
@@ -77,17 +77,19 @@ impl Backend for Adapter {
             return self.conn.blocking_as(user, db, &ops[0]);
         }
         if exec {
-            if let Some(cl) = &self.cluster {
+            if let Some(cl) = &self.cluster
+                && let Some(flags) = &self.flags
+            {
                 let d = cl.route_ops(
                     &ops,
-                    self.flags.readonly.load(Ordering::Acquire),
-                    self.flags.asking.load(Ordering::Acquire),
+                    flags.readonly.load(Ordering::Acquire),
+                    flags.asking.load(Ordering::Acquire),
                 );
                 if !d.is_allow() {
                     self.conn.clear();
                     return d.into_reply();
                 }
-                self.flags.asking.store(false, Ordering::Release);
+                flags.asking.store(false, Ordering::Release);
             }
             let mut ops = ops;
             for op in &mut ops {
@@ -95,13 +97,9 @@ impl Backend for Adapter {
                     continue;
                 }
                 if let Err(denial) = self.acl.check_op(user, op) {
-                    self.acl.record(
-                        user,
-                        denial.reason,
-                        "multi",
-                        &denial.object,
-                        &self.client_info,
-                    );
+                    let info = client_info(self.id, "exec", user, 2);
+                    self.acl
+                        .record(user, denial.reason, "multi", &denial.object, &info);
                     *op = Op {
                         name: format!("__ACL_CHANGED__:{}", denial.reason),
                         args: vec![],
@@ -127,21 +125,31 @@ impl PushSink for Sink {
         self.0.send(reply)
     }
 }
+#[derive(Default)]
+struct ClientSubs {
+    channels: BTreeSet<Vec<u8>>,
+    shard_channels: BTreeSet<Vec<u8>>,
+    patterns: BTreeSet<Vec<u8>>,
+}
+impl ClientSubs {
+    fn is_empty(&self) -> bool {
+        self.channels.is_empty() && self.shard_channels.is_empty() && self.patterns.is_empty()
+    }
+}
 pub(crate) struct Client {
     session: Session<Adapter>,
     admin: Arc<Admin>,
     acl: Arc<rr_engine::Acl>,
     id: u64,
-    user: String,
+    user: Cow<'static, str>,
     acl_gen: u64,
     unrestricted: bool,
     authed: bool,
+    outbound: Option<Outbound>,
     sink: Option<Arc<Sink>>,
-    channels: BTreeSet<Vec<u8>>,
-    shard_channels: BTreeSet<Vec<u8>>,
-    patterns: BTreeSet<Vec<u8>>,
+    subs: Option<Box<ClientSubs>>,
     cluster: Option<Arc<cluster::Cluster>>,
-    flags: Arc<ClientFlags>,
+    flags: Option<Arc<ClientFlags>>,
     replica_port: u16,
     fast_ok: bool,
     acl_state: Arc<std::sync::Mutex<ClientAclState>>,
@@ -152,7 +160,7 @@ impl Client {
         admin: Arc<Admin>,
         id: u64,
         cluster: Option<Arc<cluster::Cluster>>,
-        flags: Arc<ClientFlags>,
+        flags: Option<Arc<ClientFlags>>,
     ) -> Self {
         let acl = admin.engine.acl().clone();
         let acl_gen = acl.generation();
@@ -163,40 +171,39 @@ impl Client {
             admin,
             acl,
             id,
-            user: "default".into(),
+            user: Cow::Borrowed("default"),
             acl_gen,
             unrestricted,
             authed,
+            outbound: None,
             sink: None,
-            channels: BTreeSet::new(),
-            shard_channels: BTreeSet::new(),
-            patterns: BTreeSet::new(),
+            subs: None,
             cluster,
             flags,
             replica_port: 0,
             fast_ok: false,
             acl_state: Arc::new(std::sync::Mutex::new(ClientAclState {
                 outbound: None,
-                user: "default".into(),
-                channels: BTreeSet::new(),
-                patterns: BTreeSet::new(),
-                provenance: BTreeSet::new(),
+                user: Cow::Borrowed("default"),
+                subs: None,
             })),
         };
         client.refresh_fast_ok();
         client
     }
     #[inline]
+    fn has_subs(&self) -> bool {
+        self.subs.as_ref().is_some_and(|s| !s.is_empty())
+    }
+    #[inline]
     fn refresh_fast_ok(&mut self) {
         self.fast_ok = !self.session.in_multi()
-            && self.channels.is_empty()
-            && self.shard_channels.is_empty()
-            && self.patterns.is_empty()
+            && !self.has_subs()
             && self.cluster.is_none()
             && self.authed
             && self.unrestricted;
     }
-    fn set_user(&mut self, user: String) {
+    fn set_user(&mut self, user: Cow<'static, str>) {
         self.session.backend_mut().user = user.clone();
         self.acl_gen = self.acl.generation();
         self.unrestricted = self.acl.is_unrestricted(&user);
@@ -235,7 +242,7 @@ impl rr_transport::Client for Client {
         Ok(false)
     }
     fn attach(&mut self, outbound: Outbound) {
-        self.sink = Some(Arc::new(Sink(outbound.clone())));
+        self.outbound = Some(outbound.clone());
         self.acl_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -277,6 +284,9 @@ impl rr_transport::Client for Client {
                         write_fast_get_cold(out, protocol, cold);
                     }
                     cursor = next;
+                    if out.needs_flush() {
+                        break;
+                    }
                 }
                 rr_resp::FastFrame::Set { key, value, next } => {
                     if blocked != 0 {
@@ -310,9 +320,7 @@ impl rr_transport::Client for Client {
             };
         };
         if !self.session.in_multi() {
-            let subscribed = !self.channels.is_empty()
-                || !self.patterns.is_empty()
-                || !self.shard_channels.is_empty();
+            let subscribed = self.has_subs();
             if subscribed
                 && self.session.protocol == 2
                 && !matches!(
@@ -351,7 +359,7 @@ impl rr_transport::Client for Client {
             };
             let r = match result {
                 Ok(u) => {
-                    self.set_user(u);
+                    self.set_user(Cow::Owned(u));
                     self.authed = true;
                     self.refresh_fast_ok();
                     Reply::Status("OK")
@@ -376,7 +384,7 @@ impl rr_transport::Client for Client {
         if !self.session.in_multi() && name.as_ref() == "RESET" && args.len() == 1 {
             self.clear_subs();
             let r = self.session.reset();
-            self.set_user("default".into());
+            self.set_user(Cow::Borrowed("default"));
             self.authed = self.admin.engine.acl().default_nopass();
             self.refresh_fast_ok();
             set_proto(self, p);
@@ -399,7 +407,7 @@ impl rr_transport::Client for Client {
                 }
             }
             if let Some(u) = final_user {
-                self.set_user(u);
+                self.set_user(Cow::Owned(u));
                 self.authed = true;
                 self.refresh_fast_ok();
             }
@@ -452,9 +460,7 @@ impl rr_transport::Client for Client {
             }
         }
         if !self.session.in_multi() {
-            let subscribed = !self.channels.is_empty()
-                || !self.patterns.is_empty()
-                || !self.shard_channels.is_empty();
+            let subscribed = self.has_subs();
             if subscribed && self.session.protocol == 2 && name.as_ref() == "PING" {
                 let msg = args.get(1).cloned().unwrap_or_default();
                 return (
@@ -463,9 +469,10 @@ impl rr_transport::Client for Client {
                 );
             }
             if let Some(cl) = self.cluster.clone() {
-                let asking = self.flags.asking.load(Ordering::Acquire);
+                let flags = self.flags.as_ref().expect("cluster flags");
+                let asking = flags.asking.load(Ordering::Acquire);
                 if name != "ASKING" {
-                    self.flags.asking.store(false, Ordering::Release);
+                    flags.asking.store(false, Ordering::Release);
                 }
                 match name.as_ref() {
                     "CLUSTER" => {
@@ -474,15 +481,15 @@ impl rr_transport::Client for Client {
                         return (r, false);
                     }
                     "READONLY" => {
-                        self.flags.readonly.store(true, Ordering::Release);
+                        flags.readonly.store(true, Ordering::Release);
                         return (Reply::Status("OK"), false);
                     }
                     "READWRITE" => {
-                        self.flags.readonly.store(false, Ordering::Release);
+                        flags.readonly.store(false, Ordering::Release);
                         return (Reply::Status("OK"), false);
                     }
                     "ASKING" => {
-                        self.flags.asking.store(true, Ordering::Release);
+                        flags.asking.store(true, Ordering::Release);
                         return (Reply::Status("OK"), false);
                     }
                     "MIGRATE" => {
@@ -565,7 +572,7 @@ impl rr_transport::Client for Client {
                     let d = cl.route(
                         name.as_ref(),
                         &args[1..],
-                        self.flags.readonly.load(Ordering::Acquire),
+                        flags.readonly.load(Ordering::Acquire),
                         asking || restore_asking,
                     );
                     if !d.is_allow() {
@@ -626,7 +633,9 @@ impl rr_transport::Client for Client {
                     | "SAVE"
             ) && let Some(r) = self.admin.request(&self.user, &args, self.id)
             {
-                self.flags.asking.store(false, Ordering::Release);
+                if let Some(flags) = &self.flags {
+                    flags.asking.store(false, Ordering::Release);
+                }
                 set_proto(self, p);
                 if self.admin.take_pending_acl_kill(self.id) {
                     return (r, true);
@@ -644,10 +653,6 @@ impl rr_transport::Client for Client {
                 set_proto(self, p);
                 return (r, false);
             }
-        }
-        if name.as_ref() == "EXEC" {
-            let info = client_info(self.id, "exec", &self.user, self.session.protocol);
-            self.session.backend_mut().client_info = info;
         }
         let stream_map =
             self.session.protocol == 3 && matches!(name.as_ref(), "XREAD" | "XREADGROUP");
@@ -672,16 +677,18 @@ pub(crate) fn make_client(
     id: u64,
     cluster: Option<Arc<cluster::Cluster>>,
 ) -> Client {
-    let flags = Arc::new(ClientFlags {
-        readonly: AtomicBool::new(false),
-        asking: AtomicBool::new(false),
+    let flags = cluster.is_some().then(|| {
+        Arc::new(ClientFlags {
+            readonly: AtomicBool::new(false),
+            asking: AtomicBool::new(false),
+        })
     });
     let adapter = Adapter {
         conn: engine.connect(id),
         replica: admin.replica.clone(),
-        user: "default".into(),
+        user: Cow::Borrowed("default"),
         acl: engine.acl().clone(),
-        client_info: client_info(id, "connect", "default", 2),
+        id,
         cluster: cluster.clone(),
         flags: flags.clone(),
     };

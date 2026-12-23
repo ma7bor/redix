@@ -6,13 +6,13 @@ type Set = BTreeSet<Vec<u8>>;
 fn load(s: &mut (impl Dataset + ?Sized), k: &[u8]) -> Result<(Set, Option<i64>, bool, Ttls), R> {
     match s.get(k) {
         None => Ok((BTreeSet::new(), None, false, Ttls::new())),
-        Some(Entry {
-            data: Data::Set(m),
-            deadline,
-            field_ttls,
-            ..
-        }) => Ok((m, deadline, true, field_ttls)),
-        _ => Err(R::err(WRONG)),
+        Some(mut entry) => {
+            let ttls = entry.take_field_ttls();
+            let Data::Set(m) = entry.data else {
+                return Err(R::err(WRONG));
+            };
+            Ok((m, entry.deadline, true, ttls))
+        }
     }
 }
 type Ttls = std::collections::BTreeMap<Vec<u8>, i64>;
@@ -22,7 +22,7 @@ fn save(s: &mut (impl Dataset + ?Sized), k: &[u8], m: Set, deadline: Option<i64>
     } else {
         ttls.retain(|x, _| m.contains(x));
         let mut e = Entry::with_deadline(Data::Set(m), deadline);
-        e.field_ttls = ttls;
+        e.set_field_ttls(ttls);
         s.put(k, Some(e))
     }
 }
@@ -261,7 +261,7 @@ fn read(name: &str, a: &Args, s: &(impl Dataset + ?Sized), now: i64) -> Result<R
         Some(Data::Set(m)) => m,
         _ => return Err(R::err(WRONG)),
     };
-    let ttls = e.map(|v| &v.field_ttls).filter(|v| !v.is_empty());
+    let ttls = e.map(Entry::field_ttls).filter(|v| !v.is_empty());
     let alive = |x: &Vec<u8>| ttls.and_then(|d| d.get(x)).is_none_or(|t| *t >= now);
     match name {
         "SCARD" => Ok(R::number(

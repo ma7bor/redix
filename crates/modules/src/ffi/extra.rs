@@ -44,7 +44,7 @@ pub(crate) extern "C" fn rm_get_key_name_from_module_key(key: *mut c_void) -> *c
 pub(crate) extern "C" fn rm_hash_field_min_expire(key: *mut c_void) -> i64 {
     with_key(key)
         .and_then(|k| k.entry.as_ref())
-        .and_then(|e| e.field_ttls.values().copied().min())
+        .and_then(|e| e.field_ttls().values().copied().min())
         .unwrap_or(-1)
 }
 pub(crate) extern "C" fn rm_dbsize(ctx: *mut CtxRepr) -> c_ulonglong {

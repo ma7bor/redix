@@ -419,7 +419,10 @@ pub fn dump(s: &mut (impl Dataset + ?Sized), a: &Args) -> Result<R, R> {
     let Some(entry) = s.get(&a[0]) else {
         return Ok(R::Null);
     };
-    Ok(R::Bulk(rr_rdb::encode_dump(&entry.data, &entry.field_ttls)))
+    Ok(R::Bulk(rr_rdb::encode_dump(
+        &entry.data,
+        entry.field_ttls(),
+    )))
 }
 pub fn restore(s: &mut (impl Dataset + ?Sized), a: &Args, t: i64) -> Result<R, R> {
     let key = &a[0];
@@ -467,12 +470,7 @@ pub fn restore(s: &mut (impl Dataset + ?Sized), a: &Args, t: i64) -> Result<R, R
                 .ok_or_else(|| R::err("ERR Invalid TTL value, must be >= 0"))?,
         )
     };
-    let entry = Entry {
-        data,
-        deadline,
-        field_ttls,
-        attrs: vec![],
-    };
+    let entry = Entry::with_extras(data, deadline, field_ttls, Vec::new());
     let alive = entry.alive(now);
     s.put(key, alive.then_some(entry));
     Ok(OK)

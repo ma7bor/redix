@@ -116,11 +116,25 @@ fn key_hash_generic(mut h: u64, key: &[u8]) -> u64 {
     h ^ (h >> 29)
 }
 
-/// Append bytes using the standard slice bulk copy so LLVM selects the best
-/// platform copy primitive without byte-by-byte remainder loops.
+/// Append a payload, copying small ones in fixed 16-byte chunks.
+///
+/// The system `memcpy` uses vector registers. macOS on Intel restores vector
+/// state lazily, so its first use after a blocking read traps into the kernel
+/// and costs more than copying a small reply. Larger payloads repay the trap.
 #[inline(always)]
 pub fn extend_bytes(dst: &mut Vec<u8>, src: &[u8]) {
-    dst.extend_from_slice(src);
+    if src.len() > 128 {
+        dst.extend_from_slice(src);
+        return;
+    }
+    dst.reserve(src.len());
+    let (chunks, tail) = src.as_chunks::<16>();
+    for chunk in chunks {
+        dst.extend_from_slice(chunk);
+    }
+    for &byte in tail {
+        dst.push(byte);
+    }
 }
 
 pub fn integer(b: &[u8]) -> Option<i64> {

@@ -190,15 +190,53 @@ impl Connection {
         let shards = &*self.engine.shards;
         let shard = owner_hash(hash, shards.len());
         let guard = shards[shard].read_guard();
-        dispatch_fast_lookup(
-            &self.engine,
-            guard.fast_get_hashed(db, key, hash),
-            |value| {
-                on_string(value);
-                None
+        match guard.fast_get_hashed(db, key, hash) {
+            rr_keyspace::FastLookup::Missing => Some(FastReadCold::Missing),
+            rr_keyspace::FastLookup::PlainInline(entry) => match &entry.data {
+                rr_keyspace::Data::String(value) => {
+                    on_string(value.as_slice());
+                    None
+                }
+                _ => Some(FastReadCold::WrongType),
             },
-            Some,
-        )
+            rr_keyspace::FastLookup::Inline(entry) => {
+                if entry
+                    .deadline
+                    .is_some_and(|deadline| is_expired(&self.engine, deadline))
+                {
+                    Some(FastReadCold::Missing)
+                } else {
+                    match &entry.data {
+                        rr_keyspace::Data::String(value) => {
+                            on_string(value.as_slice());
+                            None
+                        }
+                        _ => Some(FastReadCold::WrongType),
+                    }
+                }
+            }
+            rr_keyspace::FastLookup::Shared(entry) => {
+                if entry
+                    .deadline
+                    .is_some_and(|deadline| is_expired(&self.engine, deadline))
+                {
+                    Some(FastReadCold::Missing)
+                } else {
+                    match &entry.data {
+                        rr_keyspace::Data::String(value) => {
+                            let bytes = value.as_slice();
+                            if bytes.len() >= rr_kernel::SHARED_REPLY_MIN {
+                                Some(FastReadCold::SharedString(entry.clone()))
+                            } else {
+                                on_string(bytes);
+                                None
+                            }
+                        }
+                        _ => Some(FastReadCold::WrongType),
+                    }
+                }
+            }
+        }
     }
     /// Borrowed single-key overwrite for unconditional plain SET. Returns
     /// `false` without touching state when the full reserved/journal path is

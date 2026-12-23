@@ -132,15 +132,11 @@ fn parse_setex(name: &str, a: &Args, now: i64) -> Result<SetExArgs, R> {
 pub(super) fn hsetex_command(a: &Args, s: &mut (impl Dataset + ?Sized), now: i64) -> Result<R, R> {
     let spec = parse_setex("HSETEX", a, now)?;
     let (mut entry, exists) = load(s, &a[0])?;
-    let Entry {
-        data: Data::Hash(m),
-        field_ttls,
-        ..
-    } = &mut entry
-    else {
+    let mut field_ttls = entry.take_field_ttls();
+    let Data::Hash(m) = &mut entry.data else {
         unreachable!()
     };
-    let purged = purge_expired(m, field_ttls, now);
+    let purged = purge_expired(m, &mut field_ttls, now);
     let fields = &a[spec.start..spec.start + spec.numfields * 2];
     if spec.flags & (HFE_FNX | HFE_FXX) != 0 {
         let all_exist = fields.chunks_exact(2).all(|p| m.contains_key(&p[0]));
@@ -152,7 +148,7 @@ pub(super) fn hsetex_command(a: &Args, s: &mut (impl Dataset + ?Sized), now: i64
         };
         if !allowed || (spec.flags & HFE_FXX != 0 && !exists) {
             if purged {
-                save(s, &a[0], entry);
+                save(s, &a[0], entry, field_ttls);
             }
             return Ok(R::Int(0));
         }
@@ -172,7 +168,7 @@ pub(super) fn hsetex_command(a: &Args, s: &mut (impl Dataset + ?Sized), now: i64
             }
         }
     }
-    save(s, &a[0], entry);
+    save(s, &a[0], entry, field_ttls);
     Ok(R::Int(1))
 }
 pub(super) fn hgetex_command(a: &Args, s: &mut (impl Dataset + ?Sized), now: i64) -> Result<R, R> {
@@ -184,15 +180,11 @@ pub(super) fn hgetex_command(a: &Args, s: &mut (impl Dataset + ?Sized), now: i64
     if !exists {
         return Ok(R::Array((0..spec.numfields).map(|_| R::Null).collect()));
     }
-    let Entry {
-        data: Data::Hash(m),
-        field_ttls,
-        ..
-    } = &mut entry
-    else {
+    let mut field_ttls = entry.take_field_ttls();
+    let Data::Hash(m) = &mut entry.data else {
         unreachable!()
     };
-    let mut changed = purge_expired(m, field_ttls, now);
+    let mut changed = purge_expired(m, &mut field_ttls, now);
     let mut out = Vec::with_capacity(spec.numfields);
     for field in &a[spec.start..spec.start + spec.numfields] {
         let Some(value) = m.get(field).cloned() else {
@@ -213,7 +205,7 @@ pub(super) fn hgetex_command(a: &Args, s: &mut (impl Dataset + ?Sized), now: i64
         }
     }
     if changed {
-        save(s, &a[0], entry);
+        save(s, &a[0], entry, field_ttls);
     }
     Ok(R::Array(out))
 }
@@ -226,15 +218,11 @@ pub(super) fn hgetdel_command(a: &Args, s: &mut (impl Dataset + ?Sized), now: i6
     if !exists {
         return Ok(R::Array((0..numfields).map(|_| R::Null).collect()));
     }
-    let Entry {
-        data: Data::Hash(m),
-        field_ttls,
-        ..
-    } = &mut entry
-    else {
+    let mut field_ttls = entry.take_field_ttls();
+    let Data::Hash(m) = &mut entry.data else {
         unreachable!()
     };
-    let mut changed = purge_expired(m, field_ttls, now);
+    let mut changed = purge_expired(m, &mut field_ttls, now);
     let mut out = Vec::with_capacity(numfields);
     for field in &a[start..] {
         if let Some(value) = m.remove(field) {
@@ -246,7 +234,7 @@ pub(super) fn hgetdel_command(a: &Args, s: &mut (impl Dataset + ?Sized), now: i6
         }
     }
     if changed {
-        save(s, &a[0], entry);
+        save(s, &a[0], entry, field_ttls);
     }
     Ok(R::Array(out))
 }

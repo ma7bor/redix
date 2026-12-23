@@ -49,11 +49,12 @@ impl Dataset for Overlay<'_> {
     }
     fn get_db(&mut self, db: u8, k: &[u8]) -> Option<Entry> {
         let mut e = self.view_db(db, k)?.clone();
-        if !e.field_ttls.is_empty()
-            && self.clock_trusted
-            && let rr_keyspace::Data::Set(m) = &mut e.data
-        {
-            e.field_ttls.retain(|x, d| {
+        if e.has_field_ttls() && self.clock_trusted && matches!(e.data, rr_keyspace::Data::Set(_)) {
+            let mut ttls = e.take_field_ttls();
+            let rr_keyspace::Data::Set(m) = &mut e.data else {
+                unreachable!()
+            };
+            ttls.retain(|x, d| {
                 if *d < self.now {
                     m.remove(x);
                     false
@@ -61,6 +62,7 @@ impl Dataset for Overlay<'_> {
                     true
                 }
             });
+            e.set_field_ttls(ttls);
         }
         Some(e)
     }
@@ -247,7 +249,7 @@ impl Overlay<'_> {
             .changes
             .values()
             .flatten()
-            .any(|e| e.deadline.is_some() || !e.field_ttls.is_empty())
+            .any(|e| e.deadline.is_some() || e.has_field_ttls())
         {
             return true;
         }
@@ -258,7 +260,7 @@ impl Overlay<'_> {
     }
     fn key_gated(&self, key: &[u8]) -> bool {
         self.raw_entry(&(self.db, key.to_vec()))
-            .is_some_and(|e| e.deadline.is_some() || !e.field_ttls.is_empty())
+            .is_some_and(|e| e.deadline.is_some() || e.has_field_ttls())
     }
     fn any_gated(&self, keys: &[Vec<u8>]) -> bool {
         keys.iter().any(|k| self.key_gated(k))

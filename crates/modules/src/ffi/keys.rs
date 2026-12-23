@@ -110,12 +110,7 @@ pub(crate) extern "C" fn rm_string_set(k: Key, s: Str) -> c_int {
     };
     let data = with_string(s).map(|x| x.data.clone()).unwrap_or_default();
     let deadline = k.entry.as_ref().and_then(|e| e.deadline);
-    k.entry = Some(Entry {
-        data: Data::String(data.into()),
-        deadline,
-        field_ttls: BTreeMap::new(),
-        attrs: vec![],
-    });
+    k.entry = Some(Entry::with_deadline(Data::String(data.into()), deadline));
     k.dirty = true;
     0
 }
@@ -158,12 +153,10 @@ pub(crate) extern "C" fn rm_string_truncate(k: Key, newlen: usize) -> c_int {
             0
         }
         None => {
-            k.entry = Some(Entry {
-                data: Data::String(vec![0; newlen].into()),
+            k.entry = Some(Entry::with_deadline(
+                Data::String(vec![0; newlen].into()),
                 deadline,
-                field_ttls: BTreeMap::new(),
-                attrs: vec![],
-            });
+            ));
             k.dirty = true;
             0
         }
@@ -227,12 +220,7 @@ pub(crate) extern "C" fn rm_list_push(k: Key, where_: c_int, ele: Str) -> c_int 
     };
     let data = with_string(ele).map(|s| s.data.clone()).unwrap_or_default();
     if k.entry.is_none() {
-        k.entry = Some(Entry {
-            data: Data::List(VecDeque::new()),
-            deadline: None,
-            field_ttls: BTreeMap::new(),
-            attrs: vec![],
-        });
+        k.entry = Some(Entry::new(Data::List(VecDeque::new())));
     }
     let Some(l) = list_of(k) else {
         return 1;
@@ -310,12 +298,7 @@ pub(crate) extern "C" fn rm_list_insert(k: Key, index: c_long, value: Str) -> c_
         .map(|s| s.data.clone())
         .unwrap_or_default();
     if k.entry.is_none() && (index == 0 || index == -1) {
-        k.entry = Some(Entry {
-            data: Data::List(VecDeque::new()),
-            deadline: None,
-            field_ttls: BTreeMap::new(),
-            attrs: vec![],
-        });
+        k.entry = Some(Entry::new(Data::List(VecDeque::new())));
         let l = list_of(k).unwrap();
         l.push_back(data);
         k.dirty = true;
@@ -360,12 +343,7 @@ pub(crate) extern "C" fn rm_zset_add(
         None => return 1,
     };
     if k.entry.is_none() {
-        k.entry = Some(Entry {
-            data: Data::Zset(BTreeMap::new()),
-            deadline: None,
-            field_ttls: BTreeMap::new(),
-            attrs: vec![],
-        });
+        k.entry = Some(Entry::new(Data::Zset(BTreeMap::new())));
     }
     let Some(Data::Zset(z)) = k.entry.as_mut().map(|e| &mut e.data) else {
         return 1;
@@ -410,12 +388,7 @@ pub(crate) extern "C" fn rm_zset_incrby(
         None => return 1,
     };
     if key.entry.is_none() {
-        key.entry = Some(Entry {
-            data: Data::Zset(BTreeMap::new()),
-            deadline: None,
-            field_ttls: BTreeMap::new(),
-            attrs: vec![],
-        });
+        key.entry = Some(Entry::new(Data::Zset(BTreeMap::new())));
     }
     let Some(Data::Zset(z)) = key.entry.as_mut().map(|e| &mut e.data) else {
         return 1;
@@ -484,12 +457,7 @@ pub(crate) fn hash_set_raw(k: Key, flags: c_int, args: *const RedixHashArg, n: u
         return 0;
     };
     if k.entry.is_none() {
-        k.entry = Some(Entry {
-            data: Data::Hash(BTreeMap::new()),
-            deadline: None,
-            field_ttls: BTreeMap::new(),
-            attrs: vec![],
-        });
+        k.entry = Some(Entry::new(Data::Hash(BTreeMap::new())));
     }
     let Some(Data::Hash(h)) = k.entry.as_mut().map(|e| &mut e.data) else {
         return 0;

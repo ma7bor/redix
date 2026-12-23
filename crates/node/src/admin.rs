@@ -19,12 +19,15 @@ use std::{
 fn seconds() -> i64 {
     (rr_kernel::monotonic_unix_ms() / 1000) as i64
 }
-pub(crate) struct ClientAclState {
-    pub outbound: Option<rr_transport::Outbound>,
-    pub user: String,
+pub(crate) struct ClientAclSubs {
     pub channels: BTreeSet<Vec<u8>>,
     pub patterns: BTreeSet<Vec<u8>>,
     pub provenance: BTreeSet<String>,
+}
+pub(crate) struct ClientAclState {
+    pub outbound: Option<rr_transport::Outbound>,
+    pub user: std::borrow::Cow<'static, str>,
+    pub subs: Option<Box<ClientAclSubs>>,
 }
 pub struct Admin {
     pub engine: Arc<Engine>,
@@ -95,9 +98,12 @@ impl Admin {
             let outbound = {
                 let snap = state.lock().unwrap_or_else(|e| e.into_inner());
                 let mut inactive = !acl.user_active(&snap.user);
-                if !inactive && (!snap.channels.is_empty() || !snap.patterns.is_empty()) {
-                    inactive = snap.provenance.iter().any(|user| !acl.user_active(user))
-                        || !acl.subscriptions_allowed(&snap.user, &snap.channels, &snap.patterns);
+                if !inactive
+                    && let Some(subs) = snap.subs.as_deref()
+                    && (!subs.channels.is_empty() || !subs.patterns.is_empty())
+                {
+                    inactive = subs.provenance.iter().any(|user| !acl.user_active(user))
+                        || !acl.subscriptions_allowed(&snap.user, &subs.channels, &subs.patterns);
                 }
                 if inactive {
                     if id == current_id {

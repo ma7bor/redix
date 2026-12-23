@@ -82,20 +82,20 @@ impl Snapshot {
         for ((db, key), e) in rows {
             if selected != Some(db) {
                 v.push(254);
-                size(&mut v, *db as usize);
+                size(&mut v, db as usize);
                 selected = Some(db);
             }
             if let Some(d) = e.deadline {
                 v.push(252);
                 v.extend(d.to_le_bytes());
             }
-            for attr in &e.attrs {
+            for attr in e.attrs() {
                 v.extend_from_slice(attr);
             }
-            let tag = objects::object_type(&e.data, &e.field_ttls);
+            let tag = objects::object_type(&e.data, e.field_ttls());
             v.push(tag);
             bytes(&mut v, key);
-            objects::encode(&e.data, &e.field_ttls, &mut v);
+            objects::encode(&e.data, e.field_ttls(), &mut v);
         }
         v.push(255);
         let c = crc64(&v);
@@ -302,13 +302,15 @@ pub fn decode_prefix(buf: &[u8]) -> io::Result<(Decoded, usize)> {
             _ => {
                 let key = string(&mut r)?;
                 let decoded = objects::decode(tag, &mut r)?;
-                let mut entry = Entry {
-                    data: decoded.data,
-                    deadline: ttl.take(),
-                    field_ttls: decoded.field_ttls,
-                    attrs: std::mem::take(&mut attrs),
-                };
-                entry.attrs.shrink_to_fit();
+                let mut entry = Entry::with_extras(
+                    decoded.data,
+                    ttl.take(),
+                    decoded.field_ttls,
+                    std::mem::take(&mut attrs),
+                );
+                if !entry.attrs().is_empty() {
+                    entry.attrs_mut().shrink_to_fit();
+                }
                 rows.push(((db, key), entry));
             }
         }

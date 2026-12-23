@@ -209,22 +209,15 @@ impl SmallBytes {
     #[cold]
     #[inline(never)]
     fn overwrite_cold(&mut self, value: &[u8]) {
-        if value.len() <= INLINE {
-            match self {
-                Self::Inline { len, data } => {
-                    data[..value.len()].copy_from_slice(value);
-                    *len = value.len() as u8;
-                }
-                Self::Heap(v) => {
-                    v.clear();
-                    v.extend_from_slice(value);
-                }
-            }
-        } else if let Self::Heap(v) = self {
+        // Retain modest spill capacity for values fluctuating around INLINE.
+        // Do not let a formerly large value pin its allocation indefinitely.
+        if let Self::Heap(v) = self
+            && v.capacity() <= value.len().saturating_mul(4).max(4 * INLINE)
+        {
             v.clear();
             v.extend_from_slice(value);
         } else {
-            *self = Self::Heap(value.to_vec());
+            *self = Self::from(value);
         }
     }
     #[inline]

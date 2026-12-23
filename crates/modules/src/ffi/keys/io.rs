@@ -81,12 +81,7 @@ pub(super) extern "C" fn rm_module_type_set_value(
     }
     let info = unsafe { &*(mt as *const ModuleTypeInfo) };
     let body = serialize_module_value(info, value);
-    k.entry = Some(Entry {
-        data: Data::Module { id: info.id, body },
-        deadline: None,
-        field_ttls: BTreeMap::new(),
-        attrs: vec![],
-    });
+    k.entry = Some(Entry::new(Data::Module { id: info.id, body }));
     k.dirty = true;
     module_values()
         .lock()

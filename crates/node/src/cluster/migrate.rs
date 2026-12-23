@@ -167,7 +167,7 @@ pub(crate) fn migrate(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             Some(_) => continue,
             None => 0,
         };
-        let payload = rr_rdb::encode_dump(&entry.data, &entry.field_ttls);
+        let payload = rr_rdb::encode_dump(&entry.data, entry.field_ttls());
         let ttl_s = ttl.to_string();
         let mut parts: Vec<&[u8]> = vec![
             b"RESTORE-ASKING".as_slice(),

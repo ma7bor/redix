@@ -195,7 +195,7 @@ impl Engine {
         let keep_deadlines = self.clock.enabled() && !sample.trusted();
         let t = sample.earliest_ms();
         for (k, v) in decoded.entries {
-            let has_deadline = v.deadline.is_some() || !v.field_ttls.is_empty();
+            let has_deadline = v.deadline.is_some() || v.has_field_ttls();
             if (keep_deadlines && has_deadline) || v.alive(t) {
                 stores[owner(&k, n)].replace(k, Some(v));
             }

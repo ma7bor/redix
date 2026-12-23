@@ -30,28 +30,31 @@ fn load(s: &mut (impl Dataset + ?Sized), k: &[u8]) -> Result<(Entry, bool), R> {
         _ => Err(R::err(WRONG)),
     }
 }
-fn save(s: &mut (impl Dataset + ?Sized), k: &[u8], entry: Entry) {
+fn save(
+    s: &mut (impl Dataset + ?Sized),
+    k: &[u8],
+    mut entry: Entry,
+    field_ttls: BTreeMap<Vec<u8>, i64>,
+) {
     let empty = matches!(&entry.data, Data::Hash(m) if m.is_empty());
     if empty {
         s.put(k, None)
     } else {
+        entry.set_field_ttls(field_ttls);
         s.put(k, Some(entry))
     }
 }
 fn purge_expired(m: &mut Hash, field_ttls: &mut BTreeMap<Vec<u8>, i64>, now: i64) -> bool {
-    if field_ttls.is_empty() || !field_ttls.values().any(|ttl| *ttl < now) {
-        return false;
-    }
-    let expired: Vec<Vec<u8>> = field_ttls
-        .iter()
-        .filter(|(_, ttl)| **ttl < now)
-        .map(|(field, _)| field.clone())
-        .collect();
-    for field in &expired {
-        m.remove(field);
-        field_ttls.remove(field);
-    }
-    !expired.is_empty()
+    let before = field_ttls.len();
+    field_ttls.retain(|field, ttl| {
+        if *ttl < now {
+            m.remove(field);
+            false
+        } else {
+            true
+        }
+    });
+    field_ttls.len() != before
 }
 fn parse_fields(a: &Args) -> Result<(usize, usize), R> {
     if !a.get(1).is_some_and(|x| x.eq_ignore_ascii_case(b"FIELDS")) {
@@ -162,15 +165,11 @@ fn expire_command(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), now: i6
     if !exists {
         return Ok(field_missing_array(spec.numfields));
     }
-    let Entry {
-        data: Data::Hash(m),
-        field_ttls,
-        ..
-    } = &mut entry
-    else {
+    let mut field_ttls = entry.take_field_ttls();
+    let Data::Hash(m) = &mut entry.data else {
         unreachable!()
     };
-    let mut changed = purge_expired(m, field_ttls, now);
+    let mut changed = purge_expired(m, &mut field_ttls, now);
     let mut out = Vec::with_capacity(spec.numfields);
     for field in &a[spec.start..] {
         if !m.contains_key(field) {
@@ -200,7 +199,7 @@ fn expire_command(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), now: i6
         changed = true;
     }
     if changed {
-        save(s, &a[0], entry);
+        save(s, &a[0], entry, field_ttls);
     }
     Ok(R::Array(out))
 }
@@ -210,15 +209,11 @@ fn persist_command(a: &Args, s: &mut (impl Dataset + ?Sized), now: i64) -> Resul
     if !exists {
         return Ok(field_missing_array(numfields));
     }
-    let Entry {
-        data: Data::Hash(m),
-        field_ttls,
-        ..
-    } = &mut entry
-    else {
+    let mut field_ttls = entry.take_field_ttls();
+    let Data::Hash(m) = &mut entry.data else {
         unreachable!()
     };
-    let mut changed = purge_expired(m, field_ttls, now);
+    let mut changed = purge_expired(m, &mut field_ttls, now);
     let mut out = Vec::with_capacity(numfields);
     for field in &a[start..] {
         if !m.contains_key(field) {
@@ -231,7 +226,7 @@ fn persist_command(a: &Args, s: &mut (impl Dataset + ?Sized), now: i64) -> Resul
         }
     }
     if changed {
-        save(s, &a[0], entry);
+        save(s, &a[0], entry, field_ttls);
     }
     Ok(R::Array(out))
 }
@@ -274,15 +269,11 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
         return persist_command(a, s, t);
     }
     let (mut entry, _) = load(s, k)?;
-    let Entry {
-        data: Data::Hash(m),
-        field_ttls,
-        ..
-    } = &mut entry
-    else {
+    let mut field_ttls = entry.take_field_ttls();
+    let Data::Hash(m) = &mut entry.data else {
         unreachable!()
     };
-    let purged = purge_expired(m, field_ttls, t);
+    let purged = purge_expired(m, &mut field_ttls, t);
     let reply = match name {
         "HDEL" => {
             let mut count = 0;
@@ -294,7 +285,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
             }
             if count == 0 {
                 if purged {
-                    save(s, k, entry);
+                    save(s, k, entry, field_ttls);
                 }
                 return Ok(R::Int(0));
             }
@@ -347,7 +338,7 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
         }
         _ => return Err(R::err(SYNTAX)),
     };
-    save(s, k, entry);
+    save(s, k, entry, field_ttls);
     Ok(reply)
 }
 fn read_field_ttl(name: &str, a: &Args, s: &(impl Dataset + ?Sized), now: i64) -> Result<R, R> {
@@ -361,12 +352,8 @@ fn read_field_ttl(name: &str, a: &Args, s: &(impl Dataset + ?Sized), now: i64) -
     let Some(entry) = entry else {
         return Ok(field_missing_array(numfields));
     };
-    let Entry {
-        data: Data::Hash(m),
-        field_ttls,
-        ..
-    } = entry
-    else {
+    let field_ttls = entry.field_ttls();
+    let Data::Hash(m) = &entry.data else {
         unreachable!()
     };
     let seconds = matches!(name, "HTTL" | "HEXPIRETIME");
@@ -396,11 +383,12 @@ fn read(name: &str, a: &Args, s: &(impl Dataset + ?Sized), now: i64) -> Result<R
     let empty = Hash::new();
     let (m, field_ttls) = match s.view(&a[0]) {
         None => (&empty, None),
-        Some(Entry {
-            data: Data::Hash(m),
-            field_ttls,
-            ..
-        }) => (m, Some(field_ttls)),
+        Some(
+            e @ Entry {
+                data: Data::Hash(m),
+                ..
+            },
+        ) => (m, Some(e.field_ttls())),
         _ => return Err(R::err(WRONG)),
     };
     let alive =

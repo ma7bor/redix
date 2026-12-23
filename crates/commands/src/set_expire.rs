@@ -55,7 +55,7 @@ pub(super) fn read(name: &str, a: &Args, s: &(impl Dataset + ?Sized), now: i64) 
                 if !set.contains(m) {
                     return R::Int(-2);
                 }
-                match entry.field_ttls.get(m) {
+                match entry.field_ttls().get(m) {
                     None => R::Int(-1),
                     Some(t) if *t < now => R::Int(-2),
                     Some(t) if seconds => R::Int((*t - base + 999) / 1000),
@@ -164,10 +164,10 @@ pub(super) fn update(
     let mut entry = s
         .get(&a[0])
         .unwrap_or_else(|| Entry::new(Data::Set(BTreeSet::new())));
+    let mut ttls = entry.take_field_ttls();
     let Data::Set(set) = &mut entry.data else {
         return Err(R::err(WRONG));
     };
-    let ttls = &mut entry.field_ttls;
     let mut changed = false;
     let reply = if name == "SADDEX" {
         if let Some(mode) = opt.when
@@ -228,6 +228,7 @@ pub(super) fn update(
     };
     if changed {
         let keep = !set.is_empty();
+        entry.set_field_ttls(ttls);
         s.put(&a[0], keep.then_some(entry));
     }
     Ok(reply)

@@ -227,14 +227,14 @@ impl Engine {
         for shard in &self.shards {
             let guard = shard.read_guard();
             for ((db, key), entry) in guard.iter() {
-                if *db != LEASE_DB {
+                if db != LEASE_DB {
                     continue;
                 }
                 if let rr_keyspace::Data::String(bytes) = &entry.data
                     && let Some(lease) = decode_lease(bytes.as_slice())
                 {
                     max_token = max_token.max(lease.token);
-                    leases.insert(key.clone(), lease);
+                    leases.insert(key.to_vec(), lease);
                 }
             }
         }
